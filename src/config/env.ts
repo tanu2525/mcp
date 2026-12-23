@@ -33,6 +33,22 @@ const EnvSchema = z.object({
 
   /** Upper bound on JSON request bodies. */
   HTTP_JSON_LIMIT: z.string().default("1mb"),
+
+  /**
+   * mock: no Authkey calls, nothing is sent (default).
+   * live: real Authkey API using AUTHKEY_API_KEY. Single-account mode until OAuth (Phase 7).
+   */
+  AUTHKEY_MODE: z.enum(["mock", "live"]).default("mock"),
+  /** Authkey account API key. Required when AUTHKEY_MODE=live. Never logged. */
+  AUTHKEY_API_KEY: z.string().trim().optional(),
+  AUTHKEY_TIMEOUT_MS: z.coerce.number().int().min(1000).max(60000).default(10000),
+  AUTHKEY_API_BASE_URL: z.url().default("https://api.authkey.io"),
+  AUTHKEY_CONSOLE_BASE_URL: z.url().default("https://console.authkey.io"),
+  AUTHKEY_WEB_BASE_URL: z.url().default("https://authkey.io"),
+}).superRefine((env, ctx) => {
+  if (env.AUTHKEY_MODE === "live" && !env.AUTHKEY_API_KEY) {
+    ctx.addIssue({ code: "custom", path: ["AUTHKEY_API_KEY"], message: "is required when AUTHKEY_MODE=live" });
+  }
 });
 
 export type Env = z.infer<typeof EnvSchema>;

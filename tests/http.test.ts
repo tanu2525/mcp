@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { request as httpRequest } from "node:http";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { startHttpServer, type RunningHttpServer } from "../src/mcp/transports/http.js";
+import { MockAuthkeyApi } from "../src/services/authkey.mock.js";
 import { captureLogger, testEnv } from "./helpers.js";
 
 /** Raw request so we can set a forged Host header (fetch forbids it). */
@@ -23,7 +24,10 @@ describe("Streamable HTTP server", () => {
   const { logger, lines } = captureLogger();
 
   beforeAll(async () => {
-    running = await startHttpServer(testEnv({ PUBLIC_BASE_URL: "https://mcp.example.test" }), logger);
+    running = await startHttpServer(testEnv({ PUBLIC_BASE_URL: "https://mcp.example.test" }), {
+      logger,
+      authkey: new MockAuthkeyApi(),
+    });
     base = running.url.replace(/\/mcp$/, "");
   });
 
@@ -63,7 +67,17 @@ describe("Streamable HTTP server", () => {
     await client.connect(new StreamableHTTPClientTransport(new URL(running.url)));
     try {
       const { tools } = await client.listTools();
-      expect(tools.map((t) => t.name)).toContain("get_server_status");
+      expect(tools.map((t) => t.name).sort()).toEqual([
+        "check_balance",
+        "get_account_info",
+        "get_server_status",
+        "send_otp",
+        "validate_authkey_credentials",
+        "verify_otp",
+      ]);
+
+      const balance = await client.callTool({ name: "check_balance", arguments: {} });
+      expect(balance.structuredContent).toEqual({ balance: 180.426684, currency: "INR" });
 
       const result = await client.callTool({ name: "get_server_status", arguments: {} });
       expect(result.structuredContent).toMatchObject({ status: "ok", transport: "http" });

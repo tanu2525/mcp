@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { createMcpServer } from "../src/mcp/server.js";
+import { MockAuthkeyApi } from "../src/services/authkey.mock.js";
 import { captureLogger } from "./helpers.js";
 
 describe("MCP server (in-memory)", () => {
@@ -8,7 +9,7 @@ describe("MCP server (in-memory)", () => {
   let close: () => Promise<void>;
 
   beforeEach(async () => {
-    const server = createMcpServer({ transport: "stdio", logger: captureLogger().logger });
+    const server = createMcpServer({ transport: "stdio", logger: captureLogger().logger, authkey: new MockAuthkeyApi() });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     client = new Client({ name: "test-client", version: "0.0.0" });
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);

@@ -4,7 +4,7 @@ Model Context Protocol (MCP) server for [Authkey](https://authkey.io): lets MCP-
 
 One server serves every client. There is no per-platform backend.
 
-> **Status: Phase 1 of 10.** The server runs over STDIO and Streamable HTTP and exposes one diagnostic tool, `get_server_status`. No Authkey API calls, authentication or messaging exist yet.
+> **Status: Phase 3 of 10.** Tools: `get_server_status`, the account tools (`check_balance`, `get_account_info`, `validate_authkey_credentials`) and OTP/2FA (`send_otp`, `verify_otp`). Default is **mock** mode (nothing is sent); `AUTHKEY_MODE=live` calls the real Authkey API for one account. OAuth and multi-customer support come in Phase 7.
 
 ## Stack
 
@@ -25,6 +25,11 @@ src/
   mcp/
     server.ts               McpServer factory (all tools/resources/prompts registered here)
     tools/system.tools.ts   get_server_status
+    tools/account.tools.ts  check_balance
+    tools/result.ts         Shared success/error result helpers for all tools
+  services/
+    authkey.service.ts      AuthkeyApi interface + response parsers (shared by mock and live clients)
+    authkey.mock.ts         Mock AuthkeyApi returning documented response shapes
     transports/http.ts      Streamable HTTP (Express): /mcp, /health, host/origin checks, access log
     transports/stdio.ts     STDIO for local development
   utils/logger.ts           JSON logs to stderr with secret redaction
@@ -92,6 +97,55 @@ Checks the server is reachable. Read-only, no cost, needs no Authkey account.
   { "server": "authkey-mcp", "version": "1.0.0", "status": "ok", "transport": "stdio | http", "timestamp": "ISO 8601" }
   ```
 
+### `check_balance`
+
+Returns the connected account's available balance. Read-only, no cost.
+
+- **Input:** `{}`
+- **Output:** `{ "balance": number, "currency": string }`
+- **Upstream:** `POST https://authkey.io/restapi/getbalance.php?authkey=…` (documented response `{ "success": true, "currency": "INR", "balance": 180.426684, "email": "…" }`).
+- **Errors:** returned as `isError: true` with a safe message and code, e.g. `Authkey did not accept the account credentials. (code: UNAUTHORIZED)`. Internal details are logged only.
+
+> Authkey documents only one account endpoint (`getbalance.php`). `get_account_info` and `validate_authkey_credentials` are built on it; there is no separate profile or credential-check API.
+
+### `get_account_info`
+
+- **Input:** `{}`
+- **Output:** `{ "email"?: string, "balance": number, "currency": string }`. The email is omitted if Authkey does not report it.
+
+### `validate_authkey_credentials`
+
+- **Input:** `{}`
+- **Output:** `{ "valid": boolean, "message": string }`
+- `valid: false` when Authkey rejects the key (HTTP 401/403 or `success: false`). If Authkey can't be reached, the tool returns an error instead, because validity is unknown.
+
+### `send_otp`
+
+Sends a one-time password via Authkey 2FA. Authkey generates the code and puts it in the template's `{#2fa#}` variable. **Sends a real message and is charged** (in live mode).
+
+- **Input:** `channel` (`sms` | `whatsapp` | `voice` | `email`), `template_id` (SID / WID / VID / MID), and either `mobile` + `country_code` (digits only, no `+`) or `email` for the email channel.
+- **Output:** `{ "status": "submitted", "log_id": string, "channel": string, "recipient": "masked", "message": string }`. `submitted` means Authkey accepted it, not that it was delivered.
+- **Upstream:** `GET https://api.authkey.io/request?authkey&mobile&country_code&sid|wid|vid` or `?authkey&email&mid`.
+
+### `verify_otp`
+
+Checks the code the user entered.
+
+- **Input:** `channel`, `otp`, `log_id` (from `send_otp`)
+- **Output:** `{ "valid": boolean, "message": string }`, e.g. `false` / `"OTP expired."` (OTPs last 5 minutes)
+- **Upstream:** `GET https://console.authkey.io/api/2fa_verify.php?authkey&channel&otp&logid`
+
+## Live mode (real Authkey calls)
+
+By default (`AUTHKEY_MODE=mock`) nothing is sent. To test with your Authkey account, create `.env` (it is git-ignored):
+
+```
+AUTHKEY_MODE=live
+AUTHKEY_API_KEY=your-authkey-from-the-dashboard
+```
+
+The npm `start`/`dev` scripts load `.env` automatically. The key is never logged. Live mode serves a single account until OAuth (Phase 7). Automated tests always use mocks.
+
 ## Testing
 
 ```bash
@@ -125,8 +179,8 @@ The container serves HTTP only. HTTPS terminates at the load balancer or reverse
 ## Roadmap
 
 1. ✅ Project initialization and basic MCP server
-2. First working tool using mock data
-3. Real Authkey account APIs
+2. ✅ First working tool using mock data (`check_balance`)
+3. ✅ Real Authkey account APIs (plus OTP/2FA)
 4. SMS and WhatsApp
 5. Email, Voice and RCS
 6. Contacts and history

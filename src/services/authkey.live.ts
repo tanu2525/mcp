@@ -1,0 +1,124 @@
+import { AppError } from "../utils/errors.js";
+import type { Logger } from "../utils/logger.js";
+import {
+  OTP_TEMPLATE_PARAM,
+  parseAccountResponse,
+  parseSubmitResponse,
+  parseVerifyResponse,
+  type AuthkeyApi,
+  type AuthkeyAccount,
+  type OtpSubmission,
+  type OtpVerification,
+  type SendOtpInput,
+  type VerifyOtpInput,
+} from "./authkey.service.js";
+
+export interface LiveAuthkeyOptions {
+  apiKey: string;
+  logger: Logger;
+  timeoutMs: number;
+  /** https://api.authkey.io: send endpoint (/request). */
+  apiBaseUrl: string;
+  /** https://console.authkey.io: 2FA verification and REST APIs. */
+  consoleBaseUrl: string;
+  /** https://authkey.io: balance endpoint. */
+  webBaseUrl: string;
+  /** Injected in tests; defaults to global fetch. */
+  fetch?: typeof fetch;
+}
+
+/**
+ * Real Authkey HTTP client for ONE account. The only class that ever holds an API key.
+ *
+ * Security:
+ * - The key travels only in the request (query param, as the Authkey docs specify).
+ * - Logs contain host + path, never the query string (which carries the key).
+ * - If Authkey echoes the key back in a response, it is scrubbed before parsing.
+ */
+export class LiveAuthkeyApi implements AuthkeyApi {
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(private readonly options: LiveAuthkeyOptions) {
+    if (!options.apiKey) throw new Error("LiveAuthkeyApi requires an API key");
+    this.fetchImpl = options.fetch ?? fetch;
+  }
+
+  async getAccount(): Promise<AuthkeyAccount> {
+    const url = this.url(this.options.webBaseUrl, "/restapi/getbalance.php", {});
+    const raw = await this.call("getAccount", url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+    });
+    return parseAccountResponse(raw);
+  }
+
+  async sendOtp(input: SendOtpInput): Promise<OtpSubmission> {
+    const params: Record<string, string> =
+      input.channel === "email"
+        ? { email: input.email }
+        : { mobile: input.mobile, country_code: input.countryCode };
+    params[OTP_TEMPLATE_PARAM[input.channel]] = input.templateId;
+
+    const url = this.url(this.options.apiBaseUrl, "/request", params);
+    return parseSubmitResponse(await this.call("sendOtp", url, { method: "GET" }));
+  }
+
+  async verifyOtp(input: VerifyOtpInput): Promise<OtpVerification> {
+    const url = this.url(this.options.consoleBaseUrl, "/api/2fa_verify.php", {
+      channel: input.channel,
+      otp: input.otp,
+      logid: input.logId,
+    });
+    return parseVerifyResponse(await this.call("verifyOtp", url, { method: "GET" }));
+  }
+
+  // ---------------------------------------------------------------- internals
+
+  private url(base: string, path: string, params: Record<string, string>): URL {
+    const url = new URL(path, base);
+    url.searchParams.set("authkey", this.options.apiKey);
+    for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
+    return url;
+  }
+
+  private async call(operation: string, url: URL, init: RequestInit): Promise<unknown> {
+    const target = { operation, host: url.host, path: url.pathname };
+    const started = Date.now();
+
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url, { ...init, signal: AbortSignal.timeout(this.options.timeoutMs) });
+    } catch (error) {
+      const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+      this.options.logger.warn("authkey_request_failed", { ...target, timedOut, error: this.scrubError(error) });
+      throw timedOut
+        ? new AppError("UPSTREAM_TIMEOUT", "Authkey did not respond in time. Please try again.")
+        : new AppError("UPSTREAM_ERROR", "Could not reach Authkey. Please try again later.");
+    }
+
+    const text = this.scrub(await response.text());
+    this.options.logger.info("authkey_request", { ...target, status: response.status, durationMs: Date.now() - started });
+
+    if (response.status === 401 || response.status === 403) {
+      throw new AppError("UNAUTHORIZED", "Authkey rejected the API key. Check that the account's Authkey is correct.");
+    }
+    if (!response.ok) {
+      throw new AppError("UPSTREAM_ERROR", `Authkey returned an error (HTTP ${response.status}).`);
+    }
+    try {
+      return JSON.parse(text) as unknown;
+    } catch {
+      this.options.logger.warn("authkey_non_json_response", { ...target, status: response.status, bodyLength: text.length });
+      throw new AppError("UPSTREAM_ERROR", "Authkey returned an unexpected (non-JSON) response.");
+    }
+  }
+
+  private scrub(text: string): string {
+    return text.split(this.options.apiKey).join("[REDACTED]");
+  }
+
+  private scrubError(error: unknown): unknown {
+    if (!(error instanceof Error)) return error;
+    return { name: error.name, message: this.scrub(error.message) };
+  }
+}

@@ -7,7 +7,8 @@ describe("STDIO server (spawned process)", () => {
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: ["--import", "tsx", "src/index.ts", "--transport=stdio"],
-      env: { ...process.env, LOG_LEVEL: "error" } as Record<string, string>,
+      // Force mock mode so this test can never send a real message.
+      env: { ...process.env, LOG_LEVEL: "error", AUTHKEY_MODE: "mock" } as Record<string, string>,
       stderr: "pipe",
     });
     const client = new Client({ name: "stdio-test-client", version: "0.0.0" });

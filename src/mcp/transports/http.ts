@@ -10,8 +10,7 @@ import {
   type McpHttpHandler,
 } from "@modelcontextprotocol/server";
 import { MCP_PATH, SERVER_INFO, type Env } from "../../config/env.js";
-import type { Logger } from "../../utils/logger.js";
-import { createMcpServer } from "../server.js";
+import { createMcpServer, type ServerDeps } from "../server.js";
 
 export interface HttpApp {
   app: Express;
@@ -28,7 +27,8 @@ function unique(values: string[]): string[] {
  * The MCP handler is stateless: a fresh McpServer is built per request, so
  * any number of replicas can run behind a load balancer without sticky sessions.
  */
-export function createHttpApp(env: Env, logger: Logger): HttpApp {
+export function createHttpApp(env: Env, deps: ServerDeps): HttpApp {
+  const { logger } = deps;
   const publicHost = new URL(env.PUBLIC_BASE_URL).hostname;
 
   // DNS-rebinding protection: only these Host / Origin hostnames are accepted.
@@ -63,7 +63,7 @@ export function createHttpApp(env: Env, logger: Logger): HttpApp {
     res.json({ status: "ok", server: SERVER_INFO.name, version: SERVER_INFO.version });
   });
 
-  const mcpHandler = createMcpHandler(() => createMcpServer({ transport: "http", logger }), {
+  const mcpHandler = createMcpHandler(() => createMcpServer({ ...deps, transport: "http" }), {
     onerror: (error) => logger.error("mcp_handler_error", { error }),
   });
   const nodeHandler = toNodeHandler(mcpHandler, {
@@ -91,8 +91,8 @@ export interface RunningHttpServer {
   close: () => Promise<void>;
 }
 
-export async function startHttpServer(env: Env, logger: Logger): Promise<RunningHttpServer> {
-  const { app, mcpHandler } = createHttpApp(env, logger);
+export async function startHttpServer(env: Env, deps: ServerDeps): Promise<RunningHttpServer> {
+  const { app, mcpHandler } = createHttpApp(env, deps);
 
   const server = await new Promise<Server>((resolve, reject) => {
     const s = app.listen(env.HTTP_PORT, env.HTTP_HOST, (error?: Error) => (error ? reject(error) : resolve(s)));

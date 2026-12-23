@@ -1,15 +1,23 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { SERVER_INFO } from "../config/env.js";
+import type { AuthkeyApi } from "../services/authkey.service.js";
 import type { Logger } from "../utils/logger.js";
+import { registerAccountTools } from "./tools/account.tools.js";
+import { registerOtpTools } from "./tools/otp.tools.js";
 import { registerSystemTools } from "./tools/system.tools.js";
 
 export type TransportKind = "stdio" | "http";
 
-/** Dependencies handed to every tool module. Grows in later phases (Authkey service, customer context). */
+/** Dependencies handed to every tool module. */
 export interface ToolDeps {
   transport: TransportKind;
   logger: Logger;
+  /** Authkey API bound to the current customer's account. */
+  authkey: AuthkeyApi;
 }
+
+/** Everything a transport needs to build servers; the transport adds its own kind. */
+export type ServerDeps = Omit<ToolDeps, "transport">;
 
 const INSTRUCTIONS =
   "Authkey MCP server: tools for the Authkey communication platform (SMS, WhatsApp, Email, Voice, RCS). " +
@@ -28,6 +36,8 @@ export function createMcpServer(deps: ToolDeps): McpServer {
   );
 
   registerSystemTools(server, deps);
+  registerAccountTools(server, deps);
+  registerOtpTools(server, deps);
 
   return server;
 }
