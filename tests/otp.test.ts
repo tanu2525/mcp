@@ -41,12 +41,12 @@ async function callExpectingError(client: Client, name: string, args: Record<str
 const SMS_ARGS = { channel: "sms", template_id: "1001", mobile: "9876543210", country_code: "91" };
 
 describe("send_otp / verify_otp", () => {
-  it("are discoverable with schemas, and send_otp is marked as not read-only", async () => {
+  it("are discoverable with schemas, and send_otp is marked as a destructive, open-world write", async () => {
     const { client } = await connect();
     const tools = (await client.listTools()).tools;
     const send = tools.find((t) => t.name === "send_otp");
     const verify = tools.find((t) => t.name === "verify_otp");
-    expect(send?.annotations?.readOnlyHint).toBe(false);
+    expect(send?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true, openWorldHint: true });
     expect(send?.description).toMatch(/charged/);
     expect(send?.inputSchema.properties).toHaveProperty("channel");
     expect(verify?.outputSchema?.properties).toHaveProperty("valid");

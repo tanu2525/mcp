@@ -5,6 +5,9 @@ import type { Logger } from "../utils/logger.js";
 import { registerAccountTools } from "./tools/account.tools.js";
 import { registerOtpTools } from "./tools/otp.tools.js";
 import { registerSystemTools } from "./tools/system.tools.js";
+import { registerSmsTools } from "./tools/sms.tools.js";
+import { registerTemplateTools } from "./tools/templates.tools.js";
+import { registerWhatsappTools } from "./tools/whatsapp.tools.js";
 
 export type TransportKind = "stdio" | "http";
 
@@ -38,6 +41,9 @@ export function createMcpServer(deps: ToolDeps): McpServer {
   registerSystemTools(server, deps);
   registerAccountTools(server, deps);
   registerOtpTools(server, deps);
+  registerTemplateTools(server, deps);
+  registerSmsTools(server, deps);
+  registerWhatsappTools(server, deps);
 
   return server;
 }

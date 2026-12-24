@@ -71,7 +71,11 @@ describe("Streamable HTTP server", () => {
         "check_balance",
         "get_account_info",
         "get_server_status",
+        "get_templates",
         "send_otp",
+        "send_sms",
+        "send_whatsapp",
+        "send_whatsapp_template",
         "validate_authkey_credentials",
         "verify_otp",
       ]);

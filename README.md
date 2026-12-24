@@ -135,6 +135,48 @@ Checks the code the user entered.
 - **Output:** `{ "valid": boolean, "message": string }`, e.g. `false` / `"OTP expired."` (OTPs last 5 minutes)
 - **Upstream:** `GET https://console.authkey.io/api/2fa_verify.php?authkey&channel&otp&logid`
 
+### `get_templates`
+
+Lists the account's templates for one channel. Read-only and free.
+
+- **Input:** `channel` (`whatsapp` | `sms` | `email` | `voice` | `rcs`, required), `search` (optional, matches name or ID), `limit` (1–200, default 50), `include_body` (default `true`).
+- **Output:** `{ "channel", "total", "returned", "templates": [{ "id", "name", "body"?, "variables": string[], "sender_id"?, "sender_name"?, "status"?, "language"?, "category"? }] }`.
+  - `id` is what to pass as the template ID when sending (WID / SID / MID / VID). For **RCS** it is the template **name**, and `sender_id` is the sender it must be sent from; each name + sender pair is listed once.
+  - `variables` are the placeholders found in the body (`{{1}}`, `{#name#}`).
+- **Upstream:** `POST https://console.authkey.io/restapi/getAllTemplate.php`, body `{ "channel": "<channel>" }`, header `Authorization: Basic <authkey>`. Authkey documents no response example; parsing follows the production Zendesk integration (list under `data` / `templates` / `results`, fields `wid`/`sid`/`mid`/`vid`, `temp_name`, `temp_body`, `sender_id`).
+
+### Sending messages: shared rules
+
+`send_sms`, `send_whatsapp_template` and `send_whatsapp` send to **one** recipient, are **charged**, and are marked `destructiveHint: true` so clients ask the user before running them.
+
+- **Output (all three):** `{ "status": "submitted", "log_id"?: string, "channel": string, "recipient": "masked", "message": string }`. `submitted` means Authkey accepted it, **not** that it was delivered. Authkey documents no status API for these channels, so delivery cannot be checked from here.
+- **Duplicate guard:** an identical send (same tool, recipient, template and content) to the same account within 2 minutes is refused unless `confirm_duplicate: true` is passed. If Authkey clearly refused a send, a retry is allowed; if the outcome is unknown (timeout, unrecognised response), the retry is blocked so it cannot charge twice. The guard is in memory, per server process.
+- **Unrecognised responses:** `requestjson.php` and `convjson.php` have no documented response, so success is detected from a `LogID` or success/submitted markers, and failure from `success:false`, `status:"error"` or error words. Anything else is returned as an error saying the message **may** have been sent.
+- **Logs:** masked recipient, template ID and variable *names* only; never message text, variable values or the key.
+
+### `send_sms`
+
+Sends an approved (DLT, for India) SMS template.
+
+- **Input:** `mobile`, `country_code`, `template_id` (SID), `variables` (object, keyed by the template's variable names, e.g. `{ "var1": "Asha" }`; up to 20, values up to 500 chars; names that would override request params such as `authkey`, `mobile`, `sid`, `fb1` are rejected), `confirm_duplicate`.
+- **Upstream:** `GET https://api.authkey.io/request?authkey&mobile&country_code&sid&<variable>=<value>`.
+
+### `send_whatsapp_template`
+
+Sends an approved WhatsApp template; works outside the 24-hour window.
+
+- **Input:** `mobile`, `country_code`, `template_id` (WID), `body_values` (array; first fills `{{1}}`), `header_media_url` (https, media templates only), `header_file_name` (document headers), `confirm_duplicate`.
+- **Upstream:** `POST https://authkey.io/restapi/requestjson.php`, header `Authorization: Basic <authkey>`, body `{ country_code, mobile, wid, type: "text" | "media", bodyValues: { "1": ... }, headerValues: { headerData, headerFileName } }`.
+
+### `send_whatsapp`
+
+Free-form WhatsApp message; WhatsApp delivers these only within 24 hours of the customer's last message.
+
+- **Input:** `mobile`, `country_code`, `brand_number` (the account's WhatsApp business number, with country code), `message_type` (`text` | `image` | `document` | `video` | `audio` | `location`), then `text`, or `media_url` (+ `caption`), or `latitude` + `longitude` (+ `location_name`, `address`); `confirm_duplicate`.
+- **Upstream:** `POST https://console.authkey.io/restapi/convjson.php`, header `Authorization: Basic <authkey>`, body `{ mobile: "<cc><number>", brand_number, message_type, message | media_url, caption | latitude, longitude, name, address }`.
+
+Not built, because Authkey documents no endpoint for them: `get_sms_status`, `get_whatsapp_status`, SMS/WhatsApp history. Bulk sending (documented) is planned behind an explicit confirmation step.
+
 ## Live mode (real Authkey calls)
 
 By default (`AUTHKEY_MODE=mock`) nothing is sent. To test with your Authkey account, create `.env` (it is git-ignored):
@@ -181,7 +223,7 @@ The container serves HTTP only. HTTPS terminates at the load balancer or reverse
 1. ✅ Project initialization and basic MCP server
 2. ✅ First working tool using mock data (`check_balance`)
 3. ✅ Real Authkey account APIs (plus OTP/2FA)
-4. SMS and WhatsApp
+4. ✅ SMS and WhatsApp (`get_templates`, `send_sms`, `send_whatsapp_template`, `send_whatsapp`)
 5. Email, Voice and RCS
 6. Contacts and history
 7. OAuth 2.1 and multi-customer authentication (MongoDB)

@@ -67,7 +67,7 @@ export function registerOtpTools(server: McpServer, deps: ToolDeps): void {
       outputSchema: SendOtpOutput,
       annotations: {
         readOnlyHint: false,
-        destructiveHint: false,
+        destructiveHint: true, // a sent, charged message cannot be recalled
         idempotentHint: false,
         openWorldHint: true,
       },

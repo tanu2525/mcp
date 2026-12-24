@@ -3,13 +3,21 @@ import type { Logger } from "../utils/logger.js";
 import {
   OTP_TEMPLATE_PARAM,
   parseAccountResponse,
+  parseMessageSubmitResponse,
   parseSubmitResponse,
+  parseTemplatesResponse,
   parseVerifyResponse,
   type AuthkeyApi,
   type AuthkeyAccount,
+  type AuthkeyTemplate,
+  type MessageSubmission,
   type OtpSubmission,
   type OtpVerification,
   type SendOtpInput,
+  type SendSmsInput,
+  type SendWhatsappMessageInput,
+  type SendWhatsappTemplateInput,
+  type TemplateChannel,
   type VerifyOtpInput,
 } from "./authkey.service.js";
 
@@ -31,7 +39,8 @@ export interface LiveAuthkeyOptions {
  * Real Authkey HTTP client for ONE account. The only class that ever holds an API key.
  *
  * Security:
- * - The key travels only in the request (query param, as the Authkey docs specify).
+ * - The key travels only in the request: as the `authkey` query param, or as
+ *   `Authorization: Basic <key>` for the endpoints the docs document that way.
  * - Logs contain host + path, never the query string (which carries the key).
  * - If Authkey echoes the key back in a response, it is scrubbed before parsing.
  */
@@ -72,16 +81,90 @@ export class LiveAuthkeyApi implements AuthkeyApi {
     return parseVerifyResponse(await this.call("verifyOtp", url, { method: "GET" }));
   }
 
+  async listTemplates(channel: TemplateChannel): Promise<AuthkeyTemplate[]> {
+    // Documented with the key in the Authorization header (raw key, as Authkey expects),
+    // so it is NOT added to the URL.
+    const url = this.url(this.options.consoleBaseUrl, "/restapi/getAllTemplate.php", {}, false);
+    const raw = await this.call("listTemplates", url, {
+      method: "POST",
+      headers: { Authorization: `Basic ${this.options.apiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ channel }),
+    });
+    return parseTemplatesResponse(raw, channel);
+  }
+
+  async sendSms(input: SendSmsInput): Promise<MessageSubmission> {
+    // GET, as the production Zendesk integration sends it. Variables go in as extra
+    // query params named after the template variable (the tool blocks reserved names).
+    const url = this.url(this.options.apiBaseUrl, "/request", {
+      ...input.variables,
+      mobile: input.mobile,
+      country_code: input.countryCode,
+      sid: input.templateId,
+    });
+    return parseMessageSubmitResponse(await this.call("sendSms", url, { method: "GET" }, true));
+  }
+
+  async sendWhatsappTemplate(input: SendWhatsappTemplateInput): Promise<MessageSubmission> {
+    const body: Record<string, unknown> = {
+      country_code: input.countryCode,
+      mobile: input.mobile,
+      wid: input.templateId,
+      type: input.header ? "media" : "text",
+    };
+    if (Object.keys(input.bodyValues).length) body.bodyValues = input.bodyValues;
+    if (input.header) {
+      body.headerValues = {
+        headerData: input.header.url,
+        ...(input.header.fileName ? { headerFileName: input.header.fileName } : {}),
+      };
+    }
+    // authkey.io host: the one the production Zendesk integration uses for this endpoint.
+    return this.postJson("sendWhatsappTemplate", this.options.webBaseUrl, "/restapi/requestjson.php", body);
+  }
+
+  async sendWhatsappMessage(input: SendWhatsappMessageInput): Promise<MessageSubmission> {
+    const c = input.content;
+    const body: Record<string, unknown> = { mobile: input.mobile, brand_number: input.brandNumber, message_type: c.type };
+    if (c.type === "text") body.message = c.text;
+    else if (c.type === "location") {
+      Object.assign(body, { latitude: String(c.latitude), longitude: String(c.longitude) });
+      if (c.name) body.name = c.name;
+      if (c.address) body.address = c.address;
+    } else {
+      body.media_url = c.mediaUrl;
+      if (c.caption) body.caption = c.caption;
+    }
+    return this.postJson("sendWhatsappMessage", this.options.consoleBaseUrl, "/restapi/convjson.php", body);
+  }
+
   // ---------------------------------------------------------------- internals
 
-  private url(base: string, path: string, params: Record<string, string>): URL {
+  /** POST JSON with the key in the Authorization header (never in the URL or body). */
+  private async postJson(operation: string, base: string, path: string, body: unknown): Promise<MessageSubmission> {
+    const url = this.url(base, path, {}, false);
+    const raw = await this.call(
+      operation,
+      url,
+      {
+        method: "POST",
+        headers: { Authorization: `Basic ${this.options.apiKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+      true,
+    );
+    return parseMessageSubmitResponse(raw);
+  }
+
+  private url(base: string, path: string, params: Record<string, string>, keyInQuery = true): URL {
     const url = new URL(path, base);
-    url.searchParams.set("authkey", this.options.apiKey);
+    if (keyInQuery) url.searchParams.set("authkey", this.options.apiKey);
     for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
     return url;
   }
 
-  private async call(operation: string, url: URL, init: RequestInit): Promise<unknown> {
+  /** allowText: send endpoints may answer plain text; return it for the parser instead of failing. */
+  private async call(operation: string, url: URL, init: RequestInit, allowText = false): Promise<unknown> {
     const target = { operation, host: url.host, path: url.pathname };
     const started = Date.now();
 
@@ -108,6 +191,7 @@ export class LiveAuthkeyApi implements AuthkeyApi {
     try {
       return JSON.parse(text) as unknown;
     } catch {
+      if (allowText) return text;
       this.options.logger.warn("authkey_non_json_response", { ...target, status: response.status, bodyLength: text.length });
       throw new AppError("UPSTREAM_ERROR", "Authkey returned an unexpected (non-JSON) response.");
     }
