@@ -3,6 +3,10 @@ import type { Logger } from "../utils/logger.js";
 import {
   OTP_TEMPLATE_PARAM,
   parseAccountResponse,
+  parseContactResponse,
+  type AddContactInput,
+  type ContactSubmission,
+  parseFlashCallStatusResponse,
   parseMessageSubmitResponse,
   parseSubmitResponse,
   parseTemplatesResponse,
@@ -10,11 +14,15 @@ import {
   type AuthkeyApi,
   type AuthkeyAccount,
   type AuthkeyTemplate,
+  type FlashCallStatus,
   type MessageSubmission,
   type OtpSubmission,
   type OtpVerification,
+  type SendEmailInput,
   type SendOtpInput,
+  type SendRcsInput,
   type SendSmsInput,
+  type SendVoiceInput,
   type SendWhatsappMessageInput,
   type SendWhatsappTemplateInput,
   type TemplateChannel,
@@ -35,15 +43,6 @@ export interface LiveAuthkeyOptions {
   fetch?: typeof fetch;
 }
 
-/**
- * Real Authkey HTTP client for ONE account. The only class that ever holds an API key.
- *
- * Security:
- * - The key travels only in the request: as the `authkey` query param, or as
- *   `Authorization: Basic <key>` for the endpoints the docs document that way.
- * - Logs contain host + path, never the query string (which carries the key).
- * - If Authkey echoes the key back in a response, it is scrubbed before parsing.
- */
 export class LiveAuthkeyApi implements AuthkeyApi {
   private readonly fetchImpl: typeof fetch;
 
@@ -82,8 +81,7 @@ export class LiveAuthkeyApi implements AuthkeyApi {
   }
 
   async listTemplates(channel: TemplateChannel): Promise<AuthkeyTemplate[]> {
-    // Documented with the key in the Authorization header (raw key, as Authkey expects),
-    // so it is NOT added to the URL.
+
     const url = this.url(this.options.consoleBaseUrl, "/restapi/getAllTemplate.php", {}, false);
     const raw = await this.call("listTemplates", url, {
       method: "POST",
@@ -94,8 +92,7 @@ export class LiveAuthkeyApi implements AuthkeyApi {
   }
 
   async sendSms(input: SendSmsInput): Promise<MessageSubmission> {
-    // GET, as the production Zendesk integration sends it. Variables go in as extra
-    // query params named after the template variable (the tool blocks reserved names).
+ 
     const url = this.url(this.options.apiBaseUrl, "/request", {
       ...input.variables,
       mobile: input.mobile,
@@ -136,6 +133,81 @@ export class LiveAuthkeyApi implements AuthkeyApi {
       if (c.caption) body.caption = c.caption;
     }
     return this.postJson("sendWhatsappMessage", this.options.consoleBaseUrl, "/restapi/convjson.php", body);
+  }
+
+  async sendEmail(input: SendEmailInput): Promise<MessageSubmission> {
+    // As the production Zendesk integration: variables are top-level fields; the
+    // tool guarantees they cannot override email / mid / username.
+    const body = { ...input.variables, email: input.email, mid: input.templateId, username: input.username };
+    return this.postJson("sendEmail", this.options.webBaseUrl, "/restapi/requestjson.php", body);
+  }
+
+  async sendVoice(input: SendVoiceInput): Promise<MessageSubmission> {
+    if (input.kind === "tts") {
+      const body = { country_code: input.countryCode, mobile: input.mobile, voice: input.text };
+      return this.postJson("sendVoice", this.options.webBaseUrl, "/restapi/requestjson.php", body);
+    }
+    const url = this.url(this.options.apiBaseUrl, "/request", {
+      ...input.variables,
+      mobile: input.mobile,
+      country_code: input.countryCode,
+      vid: input.templateId,
+    });
+    return parseMessageSubmitResponse(await this.call("sendVoice", url, { method: "GET" }, true));
+  }
+
+  async sendFlashCall(input: { mobile: string }): Promise<MessageSubmission> {
+    const url = this.url(this.options.consoleBaseUrl, "/restapi/flashcall.php", { mobile: input.mobile });
+    return parseMessageSubmitResponse(await this.call("sendFlashCall", url, { method: "GET" }, true));
+  }
+
+  async getFlashCallStatus(logId: string): Promise<FlashCallStatus> {
+    const url = this.url(this.options.consoleBaseUrl, "/restapi/flashcall_status.php", { logid: logId });
+    return parseFlashCallStatusResponse(await this.call("getFlashCallStatus", url, { method: "GET" }), logId);
+  }
+
+  async addContact(input: AddContactInput): Promise<ContactSubmission> {
+    // Documented (and used by the Zendesk integration) with the key IN THE BODY and no
+    // auth header. Extra columns go first so they can never replace the required keys.
+    const body = {
+      ...input.fields,
+      authkey: this.options.apiKey,
+      list_name: input.listName,
+      source: input.source,
+      country_code: input.countryCode,
+      mobile: input.mobile,
+    };
+    const url = this.url(this.options.consoleBaseUrl, "/restapi/addlistdata.php", {}, false);
+    const raw = await this.call(
+      "addContact",
+      url,
+      { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify(body) },
+      true,
+    );
+    return parseContactResponse(raw);
+  }
+
+  async sendRcs(input: SendRcsInput): Promise<MessageSubmission> {
+    // Documented (and used by the Zendesk integration) with the key IN THE BODY and no
+    // auth header. The body is never logged; call() scrubs the key from responses.
+    const body = {
+      version: "1.0",
+      authkey: this.options.apiKey,
+      encrpt: "0",
+      template_id: input.templateName,
+      country_code: input.countryCode,
+      is_unicode: 0,
+      sender: input.senderId,
+      messages: [{ dest: [input.mobile], param: input.variables }],
+    };
+    const url = this.url(this.options.consoleBaseUrl, "/restapi/bulkrcs_json.php", {}, false);
+    const raw = await this.call(
+      "sendRcs",
+      url,
+      { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify(body) },
+      true,
+    );
+    return parseMessageSubmitResponse(raw);
   }
 
   // ---------------------------------------------------------------- internals

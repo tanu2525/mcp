@@ -3,7 +3,9 @@ import * as z from "zod/v4";
 import { WHATSAPP_MESSAGE_TYPES, type WhatsappMessageContent } from "../../services/authkey.service.js";
 import { CountryCode, MobileNumber, TemplateId, maskRecipient } from "../../utils/validation.js";
 import type { ToolDeps } from "../server.js";
+import { toolError } from "./result.js";
 import { ConfirmDuplicate, SendOutput, runGuardedSend } from "./send-guard.js";
+import { checkTemplate } from "./template-check.js";
 
 /**
  * WhatsApp tools, as documented by Authkey:
@@ -27,7 +29,7 @@ const SendTemplateArgs = z.object({
     .default([])
     .describe(
       "Values for the template body variables in order: the first fills {{1}}, the second {{2}}, and so on. " +
-        "Must match the number of variables in the template.",
+        "Must match the number of variables in the template; this is checked before sending.",
     ),
   header_media_url: HttpsUrl.optional().describe(
     "For media templates only: public https URL of the header image, video or document",
@@ -101,15 +103,22 @@ export function registerWhatsappTools(server: McpServer, deps: ToolDeps): void {
       description:
         "Send an approved WhatsApp template (WID) to ONE number, filling its body variables in order and, for media " +
         "templates, its header image/video/document. Works at any time, unlike free-form messages. " +
-        "Use get_templates (channel whatsapp) first to find the WID and how many variables it has. " +
+        "Use get_template (channel whatsapp) first to see the template text and how many variables it has. " +
+        "The template is looked up and the number of values checked before anything is sent. " +
         "This sends a real message and is charged: before calling, show the user the recipient, template and values " +
         "and get their confirmation. 'submitted' means accepted by Authkey, not delivered.",
       inputSchema: SendTemplateArgs,
       outputSchema: SendOutput,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    async (args) =>
-      runGuardedSend(deps, {
+    async (args) => {
+      let checked;
+      try {
+        checked = await checkTemplate(deps.authkey, { channel: "whatsapp", id: args.template_id }, args.body_values);
+      } catch (error) {
+        return toolError("send_whatsapp_template", error, deps.logger);
+      }
+      return runGuardedSend(deps, {
         tool: "send_whatsapp_template",
         channel: "whatsapp",
         recipient: maskRecipient(`${args.country_code}${args.mobile}`),
@@ -126,7 +135,10 @@ export function registerWhatsappTools(server: McpServer, deps: ToolDeps): void {
               ? { header: { url: args.header_media_url, ...(args.header_file_name ? { fileName: args.header_file_name } : {}) } }
               : {}),
           }),
-      }),
+        template: checked.label,
+        ...(checked.preview ? { preview: checked.preview } : {}),
+      });
+    },
   );
 
   server.registerTool(

@@ -145,11 +145,28 @@ Lists the account's templates for one channel. Read-only and free.
   - `variables` are the placeholders found in the body (`{{1}}`, `{#name#}`).
 - **Upstream:** `POST https://console.authkey.io/restapi/getAllTemplate.php`, body `{ "channel": "<channel>" }`, header `Authorization: Basic <authkey>`. Authkey documents no response example; parsing follows the production Zendesk integration (list under `data` / `templates` / `results`, fields `wid`/`sid`/`mid`/`vid`, `temp_name`, `temp_body`, `sender_id`).
 
+  - In this list, template text longer than 600 characters is cut short; `get_template` returns it in full.
+
+### `get_template`
+
+Shows **one** template by channel and ID: its full text, the values it needs and which tool sends it. Optionally previews the filled-in message. Read-only and free; sends nothing.
+
+- **Input:** `channel` (required), `template_id` (required; WID / SID / MID / VID, or the template **name** for RCS), `sender_id` (RCS only, when one name exists for several senders), `values` (optional preview values: by variable name, e.g. `{ "name": "Asha" }`, or for WhatsApp by position, e.g. `{ "1": "Asha", "2": "ORD-7" }`).
+- **Output:** the `get_templates` fields (`id`, `name`, `body`, `variables`, `sender_id`, `status`...) plus `channel`, `required_values` (names the user must give; for WhatsApp the positions `1`, `2`...), `auto_filled` (e.g. `2fa`, or `username` for email), `text_known` (false when Authkey returned no template text), `how_to_send` (tool and parameters), `preview`? and `preview_problem`? (what sending these values would be refused for).
+- **Errors:** `NOT_FOUND` when the account has no such template.
+
 ### Sending messages: shared rules
 
-`send_sms`, `send_whatsapp_template` and `send_whatsapp` send to **one** recipient, are **charged**, and are marked `destructiveHint: true` so clients ask the user before running them.
+`send_sms`, `send_whatsapp_template`, `send_whatsapp`, `send_email`, `send_voice`, `send_flash_call` and `send_rcs` send to **one** recipient, are **charged**, and are marked `destructiveHint: true` so clients ask the user before running them.
 
-- **Output (all three):** `{ "status": "submitted", "log_id"?: string, "channel": string, "recipient": "masked", "message": string }`. `submitted` means Authkey accepted it, **not** that it was delivered. Authkey documents no status API for these channels, so delivery cannot be checked from here.
+- **Template check (every template send):** before anything is sent, the template is looked up in the account's own template list, and the values are matched against its placeholders: `{#name#}` (SMS, voice, email), `{{1}}` (WhatsApp) and `[name]` (RCS). Values are always keyed by the bare name, without brackets. The send is refused, with nothing sent and nothing charged, when:
+  - the template ID (or RCS name/sender) is not in the account;
+  - its status says it is rejected, pending, paused or disabled (unknown or numeric statuses are not blocked);
+  - a variable is missing or empty, or a given name is not in the template (names must match exactly);
+  - the number of WhatsApp `body_values` differs from the template's `{{n}}` count;
+  - it is an OTP template (`{#2fa#}`): use `send_otp`, which generates the code.
+  If Authkey returns a template without its text, only its existence is checked. This adds one `getAllTemplate.php` call per send.
+- **Output (all sends):** `{ "status": "submitted", "log_id"?: string, "channel": string, "recipient": "masked", "message": string, "template"?: "name (id)", "preview"?: string }`. `preview` is the template text with the values filled in, as worked out by this server; Authkey's final text may differ slightly. `submitted` means Authkey accepted it, **not** that it was delivered. Authkey documents no status API for these channels, so delivery cannot be checked from here.
 - **Duplicate guard:** an identical send (same tool, recipient, template and content) to the same account within 2 minutes is refused unless `confirm_duplicate: true` is passed. If Authkey clearly refused a send, a retry is allowed; if the outcome is unknown (timeout, unrecognised response), the retry is blocked so it cannot charge twice. The guard is in memory, per server process.
 - **Unrecognised responses:** `requestjson.php` and `convjson.php` have no documented response, so success is detected from a `LogID` or success/submitted markers, and failure from `success:false`, `status:"error"` or error words. Anything else is returned as an error saying the message **may** have been sent.
 - **Logs:** masked recipient, template ID and variable *names* only; never message text, variable values or the key.
@@ -158,7 +175,7 @@ Lists the account's templates for one channel. Read-only and free.
 
 Sends an approved (DLT, for India) SMS template.
 
-- **Input:** `mobile`, `country_code`, `template_id` (SID), `variables` (object, keyed by the template's variable names, e.g. `{ "var1": "Asha" }`; up to 20, values up to 500 chars; names that would override request params such as `authkey`, `mobile`, `sid`, `fb1` are rejected), `confirm_duplicate`.
+- **Input:** `mobile`, `country_code`, `template_id` (SID), `variables` (object, keyed by the name inside each `{#...#}` placeholder: template `Dear {#var1#}` → `{ "var1": "Asha" }`; every placeholder needs a value; up to 20, values up to 500 chars; names that would override request params such as `authkey`, `mobile`, `sid`, `fb1` are rejected), `confirm_duplicate`.
 - **Upstream:** `GET https://api.authkey.io/request?authkey&mobile&country_code&sid&<variable>=<value>`.
 
 ### `send_whatsapp_template`
@@ -175,7 +192,55 @@ Free-form WhatsApp message; WhatsApp delivers these only within 24 hours of the 
 - **Input:** `mobile`, `country_code`, `brand_number` (the account's WhatsApp business number, with country code), `message_type` (`text` | `image` | `document` | `video` | `audio` | `location`), then `text`, or `media_url` (+ `caption`), or `latitude` + `longitude` (+ `location_name`, `address`); `confirm_duplicate`.
 - **Upstream:** `POST https://console.authkey.io/restapi/convjson.php`, header `Authorization: Basic <authkey>`, body `{ mobile: "<cc><number>", brand_number, message_type, message | media_url, caption | latitude, longitude, name, address }`.
 
-Not built, because Authkey documents no endpoint for them: `get_sms_status`, `get_whatsapp_status`, SMS/WhatsApp history. Bulk sending (documented) is planned behind an explicit confirmation step.
+### `send_email`
+
+Sends an approved email template; subject and body come from the template (Authkey has no free-form email API).
+
+- **Input:** `email`, `template_id` (MID), `name` (optional; Authkey's `username`, defaults to the part before `@`), `variables` (keyed by template variable name; `{#username#}` is filled from `name`; `email`, `mid`, `username`, `authkey` are refused), `confirm_duplicate`.
+- **Upstream:** `POST https://authkey.io/restapi/requestjson.php`, header `Authorization: Basic <authkey>`, body `{ ...variables, email, mid, username }`.
+
+### `send_voice`
+
+Automated voice call: approved template **or** text-to-speech (exactly one).
+
+- **Input:** `mobile`, `country_code`, then `template_id` (VID) + optional `variables`, **or** `text` (up to 1000 chars); `confirm_duplicate`.
+- **Upstream:** template: `GET https://api.authkey.io/request?authkey&mobile&country_code&vid&<variable>=<value>`. TTS: `POST https://authkey.io/restapi/requestjson.php` body `{ country_code, mobile, voice }`, Basic auth.
+
+### `send_flash_call` / `get_flash_call_status`
+
+Flash (missed) call for verification, and its status: the only status API Authkey documents.
+
+- **send_flash_call input:** `mobile` (Authkey's API takes no country code), `confirm_duplicate`. Output as other sends; keep `log_id`.
+- **get_flash_call_status input:** `log_id`. **Output:** `{ log_id, status, recipient?, caller_id?, call_start_time?, call_end_time? }`; `status` is passed through as Authkey reports it (docs show only `Submitted`). Read-only.
+- **Upstream:** `GET https://console.authkey.io/restapi/flashcall.php?authkey&mobile` and `.../flashcall_status.php?authkey&logid`.
+
+### `send_rcs`
+
+Sends an approved RCS template to one number.
+
+RCS templates mark their variables with square brackets. For `Hello [name], order [order_id]`, pass `variables: { "name": "Asha", "order_id": "ORD-7" }`; they are sent as `param: { "name": "Asha", "order_id": "ORD-7" }`.
+
+- **Input:** `mobile`, `country_code`, `template_name` (the `id` from `get_templates`, channel `rcs`), `sender_id` (optional: if omitted, looked up from the template list; if given, checked against it; if the name exists for several senders the tool asks you to choose), `variables`, `confirm_duplicate`.
+- **Upstream:** `POST https://console.authkey.io/restapi/bulkrcs_json.php`, body `{ version: "1.0", authkey, encrpt: "0", template_id: <name>, country_code, is_unicode: 0, sender, messages: [{ dest: [mobile], param: variables }] }`. This endpoint takes the key **in the body** (documented with no auth header); the body is never logged.
+
+### `add_contact`
+
+Adds one contact to a contact list. Not charged, but it changes the account's data, so the client confirms first.
+
+- **Input:** `list_name` (letters only: no spaces, numbers or special characters), `mobile`, `country_code`, `source` (where the contact came from, e.g. `Zoho`; default `MCP`), `fields` (extra columns, e.g. `{ "name": "Asha", "email": "asha@example.com", "platform": "Shopify" }`; up to 20; `authkey`, `list_name`, `source`, `country_code`, `mobile` are refused).
+- **Output:** `{ "status": "added", "list_name", "source", "recipient": "masked", "fields": [names], "message" }`.
+- **Upstream:** `POST https://console.authkey.io/restapi/addlistdata.php`, body `{ ...fields, authkey, list_name, source, country_code, mobile }`, key in the body (no auth header, as documented); never logged. Authkey documents no response, so success and failure are read from `success` / `status` / the message, and anything unclear is reported as "MAY have been added".
+
+### `add_contacts`
+
+Adds up to 100 contacts to one list, using the same endpoint once per contact (4 at a time).
+
+- **Input:** `list_name`, `source`, `country_code` (default for all), `contacts` (1–100 of `{ mobile, country_code?, fields? }`; duplicate numbers are refused), `confirmed` (must be `true`, set only after the user has seen the list and the contacts).
+- **Output:** `{ list_name, source, total, added, failed, unknown, skipped, results: [{ index, recipient, status, message }] }`. `failed` means Authkey refused it; `unknown` means it MAY have been added; `skipped` means it was not attempted because the key was refused. The result is an error only when nothing was added.
+
+Authkey documents no API to list contact lists or read contacts back, so `get_contact_lists` and `get_contacts` are not built.
+
+Not built, because Authkey documents no endpoint for them: delivery status and history for SMS, WhatsApp, email, voice calls and RCS. Bulk sending (documented) is planned behind an explicit confirmation step.
 
 ## Live mode (real Authkey calls)
 
@@ -224,8 +289,8 @@ The container serves HTTP only. HTTPS terminates at the load balancer or reverse
 2. ✅ First working tool using mock data (`check_balance`)
 3. ✅ Real Authkey account APIs (plus OTP/2FA)
 4. ✅ SMS and WhatsApp (`get_templates`, `send_sms`, `send_whatsapp_template`, `send_whatsapp`)
-5. Email, Voice and RCS
-6. Contacts and history
+5. ✅ Email, Voice and RCS (`send_email`, `send_voice`, `send_flash_call`, `get_flash_call_status`, `send_rcs`)
+6. ✅ Contacts (`add_contact`, `add_contacts`) and `get_template`. History, delivery reports and contact listing: no Authkey API exists.
 7. OAuth 2.1 and multi-customer authentication (MongoDB)
 8. Resources and prompts
 9. Testing and security hardening

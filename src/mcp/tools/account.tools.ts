@@ -4,11 +4,7 @@ import { AppError } from "../../utils/errors.js";
 import type { ToolDeps } from "../server.js";
 import { toolError, toolSuccess } from "./result.js";
 
-/**
- * Account tools. Authkey documents a single account endpoint (getbalance.php), which
- * reports balance, currency and the account email. All three tools are built on it;
- * there is no separate profile or credential-check endpoint in the Authkey docs.
- */
+
 
 const READ_ONLY = {
   readOnlyHint: true,

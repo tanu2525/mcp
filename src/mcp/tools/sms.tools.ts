@@ -1,8 +1,10 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import * as z from "zod/v4";
-import { CountryCode, MobileNumber, TemplateId, maskRecipient } from "../../utils/validation.js";
+import { CountryCode, MobileNumber, TemplateId, maskRecipient, templateVariables } from "../../utils/validation.js";
 import type { ToolDeps } from "../server.js";
+import { toolError } from "./result.js";
 import { ConfirmDuplicate, SendOutput, runGuardedSend } from "./send-guard.js";
+import { checkTemplate } from "./template-check.js";
 
 /**
  * SMS tools. Authkey documents sending approved (DLT) templates to one number via
@@ -11,21 +13,13 @@ import { ConfirmDuplicate, SendOutput, runGuardedSend } from "./send-guard.js";
  */
 
 /** Query params the send URL already uses; a variable must never override them. */
-const RESERVED = new Set(["authkey", "mobile", "country_code", "sid", "wid", "vid", "mid", "email", "sender"]);
-const isReserved = (name: string) => RESERVED.has(name.toLowerCase()) || /^fb\d+/i.test(name);
-
-const SmsVariables = z
-  .record(
-    z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,39}$/, "Variable names are letters, digits and '_', starting with a letter"),
-    z.string().max(500, "A variable value can be at most 500 characters"),
-  )
-  .default({})
-  .refine((vars) => Object.keys(vars).length <= 20, "At most 20 variables")
-  .refine((vars) => !Object.keys(vars).some(isReserved), "Variable names cannot be authkey, mobile, country_code, sid, wid, vid, mid, email, sender or fbN")
-  .describe(
-    "Template variables, keyed by the variable name defined in the SMS template (e.g. { \"var1\": \"John\" }). " +
-      "Use get_templates with channel sms to see the template text.",
-  );
+const SmsVariables = templateVariables(
+  ["authkey", "mobile", "country_code", "sid", "wid", "vid", "mid", "email", "sender", "fbN"],
+  "Template variables, keyed by the name inside each {#...#} placeholder of the SMS template " +
+    "(template 'Dear {#name#}' -> { \"name\": \"Asha\" }). Every placeholder needs a value. " +
+    "Use get_template with channel sms to see the template text and its variables.",
+  /^fb\d+/i,
+);
 
 const SendSmsArgs = z.object({
   mobile: MobileNumber,
@@ -42,6 +36,8 @@ export function registerSmsTools(server: McpServer, deps: ToolDeps): void {
       title: "Send SMS",
       description:
         "Send an SMS to ONE mobile number using an approved Authkey SMS template (SID), filling the template's variables. " +
+        "The template is looked up first and every variable is checked against it: missing or unknown variables are " +
+        "refused before anything is sent. The result includes the filled-in message text. " +
         "For India, the template must be DLT-approved. " +
         "This sends a real message and is charged to the Authkey account: before calling, show the user the recipient, " +
         "template and variable values and get their confirmation. " +
@@ -50,8 +46,14 @@ export function registerSmsTools(server: McpServer, deps: ToolDeps): void {
       outputSchema: SendOutput,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    async (args) =>
-      runGuardedSend(deps, {
+    async (args) => {
+      let checked;
+      try {
+        checked = await checkTemplate(deps.authkey, { channel: "sms", id: args.template_id }, args.variables);
+      } catch (error) {
+        return toolError("send_sms", error, deps.logger);
+      }
+      return runGuardedSend(deps, {
         tool: "send_sms",
         channel: "sms",
         recipient: maskRecipient(`${args.country_code}${args.mobile}`),
@@ -65,6 +67,9 @@ export function registerSmsTools(server: McpServer, deps: ToolDeps): void {
             templateId: args.template_id,
             variables: args.variables,
           }),
-      }),
+        template: checked.label,
+        ...(checked.preview ? { preview: checked.preview } : {}),
+      });
+    },
   );
 }

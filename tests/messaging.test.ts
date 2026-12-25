@@ -39,8 +39,11 @@ function publicError(fn: () => unknown): string {
 const textOf = (r: { content?: unknown }) =>
   ((r.content as Array<{ text?: string }> | undefined) ?? []).map((c) => c.text ?? "").join("\n");
 
-const SMS = { mobile: "9876543210", country_code: "91", template_id: "1001", variables: { var1: "Asha" } };
-const WA = { mobile: "9876543210", country_code: "91", template_id: "150", body_values: ["Asha", "ORD-7"] };
+const SMS = { mobile: "9876543210", country_code: "91", template_id: "1002", variables: { var1: "Asha" } };
+const WA = { mobile: "9876543210", country_code: "91", template_id: "101", body_values: ["Asha", "ORD-7"] };
+
+/** Calls that send something; template lookups are left out. */
+const sends = (authkey: MockAuthkeyApi) => authkey.calls.filter((c) => c.method !== "listTemplates");
 
 describe("messaging tools: discovery", () => {
   it("registers send tools as non-read-only and destructive", async () => {
@@ -63,8 +66,13 @@ describe("send_sms", () => {
     expect((r.structuredContent as { log_id: string }).log_id).toMatch(/^[a-f0-9]{32}$/);
     expect(textOf(r)).toMatch(/not delivered/);
     expect(authkey.calls).toEqual([
-      { method: "sendSms", input: { mobile: "9876543210", countryCode: "91", templateId: "1001", variables: { var1: "Asha" } } },
+      { method: "listTemplates", input: "sms" },
+      { method: "sendSms", input: { mobile: "9876543210", countryCode: "91", templateId: "1002", variables: { var1: "Asha" } } },
     ]);
+    expect(r.structuredContent).toMatchObject({
+      template: "order_update (1002)",
+      preview: "Dear Asha, your order has shipped. - DEMO",
+    });
     // logs carry variable NAMES only, never values or the full number
     const log = lines.join("\n");
     expect(log).toContain("message_submitted");
@@ -88,7 +96,7 @@ describe("send_sms", () => {
       const r = await client.callTool({ name: "send_sms", arguments: args });
       expect(r.isError, JSON.stringify(args).slice(0, 80)).toBe(true);
     }
-    expect(authkey.calls).toEqual([]);
+    expect(sends(authkey)).toEqual([]);
   });
 
   it("reports Authkey's refusal as an error", async () => {
@@ -113,21 +121,21 @@ describe("duplicate-send guard", () => {
 
     const forced = await client.callTool({ name: "send_sms", arguments: { ...SMS, confirm_duplicate: true } });
     expect(forced.isError).toBeFalsy();
-    expect(authkey.calls.map((c) => c.method)).toEqual(["sendSms", "sendSms", "sendSms"]);
+    expect(sends(authkey).map((c) => c.method)).toEqual(["sendSms", "sendSms", "sendSms"]);
   });
 
   it("lets a retry through after a definite refusal, but not after an unknown outcome", async () => {
     const refused = await connect({ messageResponse: { success: false, message: "Insufficient balance" } });
     await refused.client.callTool({ name: "send_sms", arguments: SMS });
     await refused.client.callTool({ name: "send_sms", arguments: SMS });
-    expect(refused.authkey.calls).toHaveLength(2);
+    expect(sends(refused.authkey)).toHaveLength(2);
     await close?.();
 
-    const timedOut = await connect({ failWith: new AppError("UPSTREAM_TIMEOUT", "Authkey did not respond in time.") });
+    const timedOut = await connect({ failSendsWith: new AppError("UPSTREAM_TIMEOUT", "Authkey did not respond in time.") });
     await timedOut.client.callTool({ name: "send_sms", arguments: SMS });
     const retry = await timedOut.client.callTool({ name: "send_sms", arguments: SMS });
     expect(textOf(retry)).toMatch(/already submitted/);
-    expect(timedOut.authkey.calls).toHaveLength(1);
+    expect(sends(timedOut.authkey)).toHaveLength(1);
   });
 
   it("keeps accounts separate", async () => {
@@ -146,9 +154,9 @@ describe("send_whatsapp_template", () => {
     const r = await client.callTool({ name: "send_whatsapp_template", arguments: WA });
     expect(r.isError).toBeFalsy();
     expect(r.structuredContent).toMatchObject({ status: "submitted", channel: "whatsapp" });
-    expect(authkey.calls[0]).toEqual({
+    expect(sends(authkey)[0]).toEqual({
       method: "sendWhatsappTemplate",
-      input: { mobile: "9876543210", countryCode: "91", templateId: "150", bodyValues: { "1": "Asha", "2": "ORD-7" } },
+      input: { mobile: "9876543210", countryCode: "91", templateId: "101", bodyValues: { "1": "Asha", "2": "ORD-7" } },
     });
   });
 
@@ -158,7 +166,7 @@ describe("send_whatsapp_template", () => {
       name: "send_whatsapp_template",
       arguments: { ...WA, header_media_url: "https://example.com/invoice.pdf", header_file_name: "Invoice 7" },
     });
-    expect(authkey.calls[0]?.input).toMatchObject({ header: { url: "https://example.com/invoice.pdf", fileName: "Invoice 7" } });
+    expect(sends(authkey)[0]?.input).toMatchObject({ header: { url: "https://example.com/invoice.pdf", fileName: "Invoice 7" } });
   });
 
   it("rejects http URLs, a file name without media, and empty values", async () => {
@@ -170,7 +178,7 @@ describe("send_whatsapp_template", () => {
     ]) {
       expect((await client.callTool({ name: "send_whatsapp_template", arguments: args })).isError).toBe(true);
     }
-    expect(authkey.calls).toEqual([]);
+    expect(sends(authkey)).toEqual([]);
   });
 });
 
@@ -214,7 +222,7 @@ describe("send_whatsapp (free-form)", () => {
     ]) {
       expect((await client.callTool({ name: "send_whatsapp", arguments: args })).isError, JSON.stringify(args)).toBe(true);
     }
-    expect(authkey.calls).toEqual([]);
+    expect(sends(authkey)).toEqual([]);
   });
 });
 

@@ -1,6 +1,10 @@
 import { randomBytes } from "node:crypto";
 import {
   parseAccountResponse,
+  parseContactResponse,
+  type AddContactInput,
+  type ContactSubmission,
+  parseFlashCallStatusResponse,
   parseMessageSubmitResponse,
   parseSubmitResponse,
   parseTemplatesResponse,
@@ -8,11 +12,15 @@ import {
   type AuthkeyApi,
   type AuthkeyAccount,
   type AuthkeyTemplate,
+  type FlashCallStatus,
   type MessageSubmission,
   type OtpSubmission,
   type OtpVerification,
+  type SendEmailInput,
   type SendOtpInput,
+  type SendRcsInput,
   type SendSmsInput,
+  type SendVoiceInput,
   type SendWhatsappMessageInput,
   type SendWhatsappTemplateInput,
   type TemplateChannel,
@@ -30,8 +38,14 @@ export interface MockAuthkeyOptions {
   templatesResponse?: Partial<Record<TemplateChannel, unknown>>;
   /** Raw payload returned by the message send endpoints (SMS, WhatsApp). Defaults to LogID + "Submitted Successfully". */
   messageResponse?: unknown;
+  /** Raw flashcall_status.php payload. Defaults to the documented example for the requested log ID. */
+  flashCallStatusResponse?: unknown;
   /** If set, every call rejects with this error (simulates network/API failures). */
   failWith?: unknown;
+  /** If set, only message sends and contact adds reject with this error; template lookups still work. */
+  failSendsWith?: unknown;
+  /** Raw addlistdata.php payload, or a function of the contact (to vary per contact). */
+  contactResponse?: unknown | ((input: AddContactInput) => unknown);
   /** Artificial latency in milliseconds. */
   delayMs?: number;
 }
@@ -58,13 +72,25 @@ export const MOCK_TEMPLATES_RESPONSE: Record<TemplateChannel, unknown> = {
       { wid: "102", temp_name: "otp_login", temp_body: "Your login code is {{1}}.", status: "approved", language: "en" },
     ],
   },
-  sms: { data: [{ sid: "1001", temp_name: "otp_sms", temp_body: "Use {#2fa#} as your OTP. - DEMO" }] },
-  email: { data: [{ mid: "201", temp_name: "welcome_mail", temp_body: "Welcome {#username#}!" }] },
-  voice: { data: [{ vid: "301", temp_name: "voice_otp", temp_body: "Your code is {#2fa#}" }] },
+  sms: {
+    data: [
+      { sid: "1001", temp_name: "otp_sms", temp_body: "Use {#2fa#} as your OTP. - DEMO" },
+      { sid: "1002", temp_name: "order_update", temp_body: "Dear {#var1#}, your order has shipped. - DEMO" },
+    ],
+  },
+  email: {
+    data: [{ mid: "201", temp_name: "welcome_mail", temp_body: "Welcome {#username#}! Your order {#order_id#} is confirmed." }],
+  },
+  voice: {
+    data: [
+      { vid: "301", temp_name: "voice_otp", temp_body: "Your code is {#2fa#}" },
+      { vid: "302", temp_name: "delivery_call", temp_body: "Hello {#name#}, your parcel arrives today." },
+    ],
+  },
   rcs: {
     data: [
-      { id: "9001", temp_name: "promo_card", temp_body: "Hello {#name#}", sender_id: "69089f56a34077bfc4bb928e", sender_name: "Demo Bot" },
-      { id: "9002", temp_name: "promo_card", temp_body: "Hello {#name#}", sender_id: "69089f56a34077bfc4bb928e", sender_name: "Demo Bot" },
+      { id: "9001", temp_name: "promo_card", temp_body: "Hello [name], your offer is ready.", sender_id: "69089f56a34077bfc4bb928e", sender_name: "Demo Bot" },
+      { id: "9002", temp_name: "promo_card", temp_body: "Hello [name], your offer is ready.", sender_id: "69089f56a34077bfc4bb928e", sender_name: "Demo Bot" },
     ],
   },
 };
@@ -120,9 +146,48 @@ export class MockAuthkeyApi implements AuthkeyApi {
     return this.submitMessage("sendWhatsappMessage", input);
   }
 
+  async sendEmail(input: SendEmailInput): Promise<MessageSubmission> {
+    return this.submitMessage("sendEmail", input);
+  }
+
+  async sendVoice(input: SendVoiceInput): Promise<MessageSubmission> {
+    return this.submitMessage("sendVoice", input);
+  }
+
+  async sendFlashCall(input: { mobile: string }): Promise<MessageSubmission> {
+    return this.submitMessage("sendFlashCall", input);
+  }
+
+  async getFlashCallStatus(logId: string): Promise<FlashCallStatus> {
+    this.calls.push({ method: "getFlashCallStatus", input: logId });
+    await this.simulate();
+    return parseFlashCallStatusResponse(
+      this.options.flashCallStatusResponse ?? {
+        success: true,
+        data: [{ mobile: "9876543210", call_start_time: "", call_end_time: "", callerid: "", logid: logId, country_code: "91", status: "Submitted" }],
+      },
+      logId,
+    );
+  }
+
+  async addContact(input: AddContactInput): Promise<ContactSubmission> {
+    this.calls.push({ method: "addContact", input });
+    await this.simulate();
+    if (this.options.failSendsWith !== undefined) throw this.options.failSendsWith;
+    const response = this.options.contactResponse;
+    return parseContactResponse(
+      typeof response === "function" ? response(input) : (response ?? { status: "Success", message: "Contact added successfully" }),
+    );
+  }
+
+  async sendRcs(input: SendRcsInput): Promise<MessageSubmission> {
+    return this.submitMessage("sendRcs", input);
+  }
+
   private async submitMessage(method: string, input: unknown): Promise<MessageSubmission> {
     this.calls.push({ method, input });
     await this.simulate();
+    if (this.options.failSendsWith !== undefined) throw this.options.failSendsWith;
     return parseMessageSubmitResponse(
       this.options.messageResponse ?? { LogID: randomBytes(16).toString("hex"), Message: "Submitted Successfully" },
     );

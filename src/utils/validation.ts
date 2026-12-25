@@ -36,3 +36,24 @@ export function maskRecipient(value: string): string {
   }
   return value.length > 4 ? `${"*".repeat(value.length - 4)}${value.slice(-4)}` : "****";
 }
+
+/**
+ * Template variables keyed by the name used in the template, e.g. { "var1": "Asha" }.
+ * `reserved` lists request fields a variable must never override (case-insensitive);
+ * names matching `reservedPattern` are refused too.
+ */
+export function templateVariables(reserved: readonly string[], description: string, reservedPattern?: RegExp) {
+  const blocked = new Set(reserved.map((r) => r.toLowerCase()));
+  const isReserved = (name: string) => blocked.has(name.toLowerCase()) || (reservedPattern?.test(name) ?? false);
+  return z
+    .record(
+      z
+        .string()
+        .regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/, "Variable names are letters, digits, '_', '.' or '-', as written in the template"),
+      z.string().max(500, "A variable value can be at most 500 characters"),
+    )
+    .default({})
+    .refine((vars) => Object.keys(vars).length <= 20, "At most 20 variables")
+    .refine((vars) => !Object.keys(vars).some(isReserved), `Variable names cannot be any of: ${reserved.join(", ")}`)
+    .describe(description);
+}

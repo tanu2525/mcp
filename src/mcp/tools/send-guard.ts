@@ -43,6 +43,11 @@ export const SendOutput = z.object({
   channel: z.string(),
   recipient: z.string().describe("Masked recipient"),
   message: z.string().describe("Message returned by Authkey"),
+  template: z.string().optional().describe("Name and ID of the template that was sent"),
+  preview: z
+    .string()
+    .optional()
+    .describe("Template text with the values filled in, as worked out by this server. Authkey's final text may differ slightly."),
 });
 
 export function fingerprint(tool: string, payload: unknown): string {
@@ -115,6 +120,10 @@ export interface GuardedSend {
   /** Safe log fields: no message text or variable values. */
   logFields?: Record<string, unknown>;
   send: () => Promise<MessageSubmission>;
+  /** Template that was checked before sending, e.g. 'order_update (1002)'. */
+  template?: string;
+  /** Template text with the values filled in. */
+  preview?: string;
 }
 
 /** Runs one send with duplicate protection and the standard result shape. */
@@ -149,7 +158,12 @@ export async function runGuardedSend(
       message: result.message,
     };
     if (result.logId) data.log_id = result.logId;
-    return toolSuccess(submittedText(s.channel, s.recipient, result), data);
+    if (s.template) data.template = s.template;
+    if (s.preview) data.preview = s.preview;
+    let text = submittedText(s.channel, s.recipient, result);
+    if (s.template) text += `\nTemplate: ${s.template}.`;
+    if (s.preview) text += `\nMessage (filled in by this server): ${s.preview}`;
+    return toolSuccess(text, data);
   } catch (error) {
     if (isDefiniteRejection(error)) releaseSend(deps.authkey, key);
     return toolError(s.tool, error, deps.logger);

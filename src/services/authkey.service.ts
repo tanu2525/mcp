@@ -12,6 +12,8 @@ import { AppError } from "../utils/errors.js";
  * Both run raw responses through the parsers below, so they handle identical payloads.
  */
 export interface AuthkeyApi {
+  /** Adds one contact to a contact list (the list is created by Authkey if needed). */
+  addContact(input: AddContactInput): Promise<ContactSubmission>;
   /** Balance, currency and account email: everything getbalance.php reports. */
   getAccount(): Promise<AuthkeyAccount>;
   sendOtp(input: SendOtpInput): Promise<OtpSubmission>;
@@ -24,6 +26,67 @@ export interface AuthkeyApi {
   sendWhatsappTemplate(input: SendWhatsappTemplateInput): Promise<MessageSubmission>;
   /** Free-form WhatsApp message inside the 24-hour service window (restapi/convjson.php). */
   sendWhatsappMessage(input: SendWhatsappMessageInput): Promise<MessageSubmission>;
+  /** Approved email template (restapi/requestjson.php with email + mid). */
+  sendEmail(input: SendEmailInput): Promise<MessageSubmission>;
+  /** Voice call: approved voice template (vid) or text-to-speech. */
+  sendVoice(input: SendVoiceInput): Promise<MessageSubmission>;
+  /** Flash (missed) call to a number (restapi/flashcall.php). */
+  sendFlashCall(input: { mobile: string }): Promise<MessageSubmission>;
+  /** Status of a flash call (restapi/flashcall_status.php). */
+  getFlashCallStatus(logId: string): Promise<FlashCallStatus>;
+  /** RCS template message to one number (restapi/bulkrcs_json.php). */
+  sendRcs(input: SendRcsInput): Promise<MessageSubmission>;
+}
+
+export interface SendEmailInput {
+  email: string;
+  /** Email template MID. */
+  templateId: string;
+  /** Recipient name; Authkey's "username" field. */
+  username: string;
+  /** Template variables, sent as top-level fields named after the variable. */
+  variables: Record<string, string>;
+}
+
+export type SendVoiceInput =
+  | { kind: "template"; mobile: string; countryCode: string; templateId: string; variables: Record<string, string> }
+  | { kind: "tts"; mobile: string; countryCode: string; text: string };
+
+/** One contact for a contact list (console.authkey.io/restapi/addlistdata.php). */
+export interface AddContactInput {
+  /** Letters only, as Authkey requires. */
+  listName: string;
+  /** Where the contact came from, e.g. "Zoho". */
+  source: string;
+  mobile: string;
+  countryCode: string;
+  /** Extra columns such as name, email or platform. */
+  fields: Record<string, string>;
+}
+
+export interface ContactSubmission {
+  message: string;
+}
+
+export interface SendRcsInput {
+  mobile: string;
+  countryCode: string;
+  /** RCS template NAME (Authkey's template_id for RCS). */
+  templateName: string;
+  /** Sender (bot) ID the template belongs to. */
+  senderId: string;
+  variables: Record<string, string>;
+}
+
+export interface FlashCallStatus {
+  logId: string;
+  /** As reported by Authkey, e.g. "Submitted". */
+  status: string;
+  mobile?: string;
+  countryCode?: string;
+  callerId?: string;
+  callStartTime?: string;
+  callEndTime?: string;
 }
 
 export interface SendSmsInput {
@@ -279,7 +342,7 @@ function normalizeTemplate(t: Record<string, unknown>): AuthkeyTemplate | null {
     name: first(t.temp_name, t.template_name, t.templateName, t.name, t.title, t.subject) ?? id,
     variables: body ? extractVariables(body) : [],
   };
-  if (body) result.body = truncate(body, 2000);
+  if (body) result.body = truncate(body, 20000);
   const senderId = first(t.sender_id, t.senderId, t.senderid, t.bot_id, t.botId, t.botid, t.sender);
   if (senderId) result.senderId = senderId;
   const senderName = first(t.sender_name, t.senderName, t.sendername, t.bot_name, t.botName, t.brand_name);
@@ -300,7 +363,12 @@ function normalizeTemplate(t: Record<string, unknown>): AuthkeyTemplate | null {
 function toRcsTemplates(templates: AuthkeyTemplate[]): AuthkeyTemplate[] {
   const seen = new Set<string>();
   return templates
-    .map((template) => ({ ...template, id: template.name }))
+    // RCS templates mark their variables with square brackets: "Hello [name]".
+    .map((template) => ({
+      ...template,
+      id: template.name,
+      variables: template.body ? extractVariables(template.body, true) : template.variables,
+    }))
     .filter((template) => {
       const key = `${template.name}|${template.senderId ?? ""}`;
       if (seen.has(key)) return false;
@@ -309,14 +377,23 @@ function toRcsTemplates(templates: AuthkeyTemplate[]): AuthkeyTemplate[] {
     });
 }
 
-/** {{1}}, {{name}}, {#var#}: the placeholder styles Authkey templates use. */
-export function extractVariables(body: string): string[] {
+/**
+ * {{1}}, {{name}}, {#var#}: the placeholder styles Authkey templates use.
+ * With `brackets` (RCS templates), [name] is a placeholder too.
+ */
+export function extractVariables(body: string, brackets = false): string[] {
   const found = new Set<string>();
-  for (const match of body.matchAll(/\{\{\s*([\w.-]{1,40})\s*\}\}|\{#\s*([\w.-]{1,40})\s*#\}/g)) {
-    found.add(match[1] ? `{{${match[1]}}}` : `{#${match[2]}#}`);
+  const pattern = brackets ? PLACEHOLDER_WITH_BRACKETS : PLACEHOLDER;
+  for (const match of body.matchAll(pattern)) {
+    if (match[1]) found.add(`{{${match[1]}}}`);
+    else if (match[2]) found.add(`{#${match[2]}#}`);
+    else if (match[3]) found.add(`[${match[3]}]`);
   }
   return [...found];
 }
+
+export const PLACEHOLDER = /\{\{\s*([\w.-]{1,40})\s*\}\}|\{#\s*([\w.-]{1,40})\s*#\}/g;
+export const PLACEHOLDER_WITH_BRACKETS = /\{\{\s*([\w.-]{1,40})\s*\}\}|\{#\s*([\w.-]{1,40})\s*#\}|\[\s*([\w.-]{1,40})\s*\]/g;
 
 function first(...values: unknown[]): string | undefined {
   for (const value of values) {
@@ -388,5 +465,73 @@ export function parseMessageSubmitResponse(raw: unknown): MessageSubmission {
   return result;
 }
 
+/**
+ * Response of addlistdata.php. Authkey documents no response example, so the same
+ * success / failure markers as message sends are used.
+ */
+export function parseContactResponse(raw: unknown): ContactSubmission {
+  const obj = isRecord(raw) ? raw : {};
+  const message = safeUpstreamMessage(obj.Message ?? obj.message ?? obj.msg ?? obj.error ?? (typeof raw === "string" ? raw : undefined));
+  const statusText = typeof obj.status === "string" ? obj.status.toLowerCase() : "";
+  const saidSuccess = obj.success === true || obj.status === true || statusText.startsWith("success");
+
+  const failed =
+    obj.success === false ||
+    obj.status === false ||
+    ["false", "error", "failed", "failure", "fail"].includes(statusText) ||
+    (!saidSuccess && message !== undefined && FAILURE_WORDS.test(message));
+  if (failed) {
+    throw new AppError(
+      "UPSTREAM_ERROR",
+      message ? `Authkey did not add the contact: ${message}` : "Authkey did not add the contact.",
+      { internalMessage: "contact response reported failure" },
+    );
+  }
+  if (!saidSuccess && !(message !== undefined && CONTACT_SUCCESS_WORDS.test(message))) {
+    throw new AppError(
+      "UPSTREAM_ERROR",
+      "Authkey returned an unrecognised response, so the contact MAY have been added. Check the list in the Authkey dashboard before retrying.",
+      { internalMessage: "contact response had neither success nor failure markers" },
+    );
+  }
+  return { message: message ?? "Contact added" };
+}
+
+const CONTACT_SUCCESS_WORDS = /added|inserted|saved|created|updated|success|exists/i;
+
 const FAILURE_WORDS = /invalid|error|fail|insufficient|expired|unauthori[sz]ed|not\s+(found|approved|valid|allowed|registered|sent)/i;
 const SUCCESS_WORDS = /submitted|accepted|queued|success|sent/i;
+
+/**
+ * Response of GET console.authkey.io/restapi/flashcall_status.php?logid=, as documented:
+ *   { "success": true, "data": [{ "mobile", "call_start_time", "call_end_time", "callerid",
+ *     "logid", "country_code", "status": "Submitted" }] }
+ * Only "Submitted" appears in the docs; other values are passed through as reported.
+ */
+export function parseFlashCallStatusResponse(raw: unknown, logId: string): FlashCallStatus {
+  const obj = isRecord(raw) ? raw : {};
+  if (obj.success === false) {
+    const upstream = safeUpstreamMessage(obj.message ?? obj.Message);
+    throw new AppError("NOT_FOUND", upstream ? `Authkey has no flash call status: ${upstream}` : "Authkey has no status for this flash call log ID.");
+  }
+  const rows = Array.isArray(obj.data) ? obj.data.filter(isRecord) : undefined;
+  if (!rows) {
+    throw new AppError("UPSTREAM_ERROR", "Authkey returned an unexpected flash call status response.", {
+      internalMessage: "flashcall_status response had no data array",
+    });
+  }
+  const row = rows.find((r) => first(r.logid) === logId) ?? rows[0];
+  if (!row) throw new AppError("NOT_FOUND", "Authkey has no status for this flash call log ID.");
+
+  const result: FlashCallStatus = { logId, status: first(row.status) ?? "unknown" };
+  const add = (key: keyof FlashCallStatus, value: unknown) => {
+    const v = first(value);
+    if (v) (result as unknown as Record<string, string>)[key] = v;
+  };
+  add("mobile", row.mobile);
+  add("countryCode", row.country_code);
+  add("callerId", row.callerid);
+  add("callStartTime", row.call_start_time);
+  add("callEndTime", row.call_end_time);
+  return result;
+}

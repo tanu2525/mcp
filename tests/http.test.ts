@@ -68,12 +68,20 @@ describe("Streamable HTTP server", () => {
     try {
       const { tools } = await client.listTools();
       expect(tools.map((t) => t.name).sort()).toEqual([
+        "add_contact",
+        "add_contacts",
         "check_balance",
         "get_account_info",
+        "get_flash_call_status",
         "get_server_status",
+        "get_template",
         "get_templates",
+        "send_email",
+        "send_flash_call",
         "send_otp",
+        "send_rcs",
         "send_sms",
+        "send_voice",
         "send_whatsapp",
         "send_whatsapp_template",
         "validate_authkey_credentials",

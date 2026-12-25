@@ -3,10 +3,14 @@ import { SERVER_INFO } from "../config/env.js";
 import type { AuthkeyApi } from "../services/authkey.service.js";
 import type { Logger } from "../utils/logger.js";
 import { registerAccountTools } from "./tools/account.tools.js";
+import { registerContactTools } from "./tools/contacts.tools.js";
+import { registerEmailTools } from "./tools/email.tools.js";
 import { registerOtpTools } from "./tools/otp.tools.js";
+import { registerRcsTools } from "./tools/rcs.tools.js";
 import { registerSystemTools } from "./tools/system.tools.js";
 import { registerSmsTools } from "./tools/sms.tools.js";
 import { registerTemplateTools } from "./tools/templates.tools.js";
+import { registerVoiceTools } from "./tools/voice.tools.js";
 import { registerWhatsappTools } from "./tools/whatsapp.tools.js";
 
 export type TransportKind = "stdio" | "http";
@@ -44,6 +48,10 @@ export function createMcpServer(deps: ToolDeps): McpServer {
   registerTemplateTools(server, deps);
   registerSmsTools(server, deps);
   registerWhatsappTools(server, deps);
+  registerEmailTools(server, deps);
+  registerVoiceTools(server, deps);
+  registerRcsTools(server, deps);
+  registerContactTools(server, deps);
 
   return server;
 }
