@@ -3,7 +3,9 @@ import { createLogger } from "./utils/logger.js";
 import { MockAuthkeyApi } from "./services/authkey.mock.js";
 import { LiveAuthkeyApi } from "./services/authkey.live.js";
 import type { AuthkeyApi } from "./services/authkey.service.js";
-import { startHttpServer } from "./mcp/transports/http.js";
+import { startHttpServer, type HttpDeps } from "./mcp/transports/http.js";
+import { createOAuthComponents } from "./auth/setup.js";
+import type { AuthkeyApiFactory } from "./services/customer.service.js";
 import { startStdioServer } from "./mcp/transports/stdio.js";
 
 type Transport = "stdio" | "http";
@@ -21,35 +23,61 @@ async function main(): Promise<void> {
   const transport = resolveTransport(process.argv.slice(2));
   const logger = createLogger(env.LOG_LEVEL, { service: SERVER_INFO.name, transport });
 
-  // Single-account mode: one Authkey key from the environment.
-  // Phase 7 resolves the client per customer from the authenticated request instead.
-  let authkey: AuthkeyApi;
-  if (env.AUTHKEY_MODE === "live" && env.AUTHKEY_API_KEY) {
-    authkey = new LiveAuthkeyApi({
-      apiKey: env.AUTHKEY_API_KEY,
-      logger,
-      timeoutMs: env.AUTHKEY_TIMEOUT_MS,
-      apiBaseUrl: env.AUTHKEY_API_BASE_URL,
-      consoleBaseUrl: env.AUTHKEY_CONSOLE_BASE_URL,
-      webBaseUrl: env.AUTHKEY_WEB_BASE_URL,
-    });
+  // Builds an Authkey client for one API key: the real API in live mode, mock data otherwise.
+  const apiFactory: AuthkeyApiFactory =
+    env.AUTHKEY_MODE === "live"
+      ? (apiKey) =>
+          new LiveAuthkeyApi({
+            apiKey,
+            logger,
+            timeoutMs: env.AUTHKEY_TIMEOUT_MS,
+            apiBaseUrl: env.AUTHKEY_API_BASE_URL,
+            consoleBaseUrl: env.AUTHKEY_CONSOLE_BASE_URL,
+            webBaseUrl: env.AUTHKEY_WEB_BASE_URL,
+          })
+      : () => new MockAuthkeyApi();
+  if (env.AUTHKEY_MODE === "live") {
     logger.warn("authkey_live_mode", { detail: "Tools call the real Authkey API. Messages are sent and charged." });
   } else {
-    authkey = new MockAuthkeyApi();
     logger.warn("authkey_mock_mode", { detail: "Authkey API calls return mock data; nothing is sent." });
   }
-  const deps = { logger, authkey };
+
+  /** Single-account mode (STDIO, or HTTP with AUTH_MODE=none): the key from AUTHKEY_API_KEY. */
+  const singleAccount = (): AuthkeyApi => {
+    if (env.AUTHKEY_MODE === "live" && !env.AUTHKEY_API_KEY) {
+      throw new Error("AUTHKEY_API_KEY is required for this transport when AUTHKEY_MODE=live");
+    }
+    return apiFactory(env.AUTHKEY_API_KEY ?? "");
+  };
 
   let shutdown: () => Promise<void>;
 
   if (transport === "stdio") {
-    const handle = startStdioServer(deps);
+    const handle = startStdioServer({ logger, authkey: singleAccount() });
     shutdown = () => handle.close();
     logger.info("server_started", { version: SERVER_INFO.version });
   } else {
-    const http = await startHttpServer(env, deps);
-    shutdown = http.close;
-    logger.info("server_started", { version: SERVER_INFO.version, url: http.url, publicUrl: env.PUBLIC_BASE_URL });
+    let httpDeps: HttpDeps;
+    let closeStore = async () => {};
+    if (env.AUTH_MODE === "oauth") {
+      const oauth = await createOAuthComponents(env, logger, apiFactory);
+      httpDeps = { logger, oauth };
+      closeStore = () => oauth.store.close();
+    } else {
+      logger.warn("auth_disabled", { detail: "AUTH_MODE=none: one Authkey account, no login. Local development only." });
+      httpDeps = { logger, authkey: singleAccount() };
+    }
+    const http = await startHttpServer(env, httpDeps);
+    shutdown = async () => {
+      await http.close();
+      await closeStore();
+    };
+    logger.info("server_started", {
+      version: SERVER_INFO.version,
+      url: http.url,
+      publicUrl: env.PUBLIC_BASE_URL,
+      auth: env.AUTH_MODE,
+    });
   }
 
   let stopping = false;

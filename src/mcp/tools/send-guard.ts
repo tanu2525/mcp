@@ -6,15 +6,6 @@ import { AppError } from "../../utils/errors.js";
 import type { Logger } from "../../utils/logger.js";
 import { toolError, toolSuccess } from "./result.js";
 
-/**
- * Shared pieces of every message-sending tool.
- *
- * Duplicate guard: models sometimes retry a tool call (timeouts, re-planning), and every
- * send is charged. An identical send to the same account within DUPLICATE_WINDOW_MS is
- * refused unless the caller passes confirm_duplicate: true. Entries are keyed per
- * account object, so one customer's sends never block another's. In-memory only:
- * after a restart, or across several server instances, the window starts again.
- */
 
 export const DUPLICATE_WINDOW_MS = 2 * 60 * 1000;
 const MAX_ENTRIES_PER_ACCOUNT = 1000;

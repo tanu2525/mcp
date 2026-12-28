@@ -10,7 +10,34 @@ import {
   type McpHttpHandler,
 } from "@modelcontextprotocol/server";
 import { MCP_PATH, SERVER_INFO, type Env } from "../../config/env.js";
-import { createMcpServer, type ServerDeps } from "../server.js";
+import type { ClientRegistry } from "../../auth/clients.js";
+import { mcpAuth } from "../../auth/middleware.js";
+import { createOAuthRouter, resourceMetadataUrl } from "../../auth/oauth.server.js";
+import type { AuthStore } from "../../auth/store.js";
+import type { AuthkeyAuthExtra, TokenService } from "../../auth/token.service.js";
+import type { AuthkeyApi } from "../../services/authkey.service.js";
+import type { CustomerService } from "../../services/customer.service.js";
+import type { Logger } from "../../utils/logger.js";
+import { createMcpServer } from "../server.js";
+
+/** OAuth mode: everything needed to sign customers in and resolve their Authkey account. */
+export interface OAuthComponents {
+  store: AuthStore;
+  clients: ClientRegistry;
+  tokens: TokenService;
+  customers: CustomerService;
+}
+
+/**
+ * Exactly one of:
+ * - authkey: single-account mode (AUTH_MODE=none, local development);
+ * - oauth: every request is authenticated and served with the caller's own Authkey account.
+ */
+export interface HttpDeps {
+  logger: Logger;
+  authkey?: AuthkeyApi;
+  oauth?: OAuthComponents;
+}
 
 export interface HttpApp {
   app: Express;
@@ -27,8 +54,9 @@ function unique(values: string[]): string[] {
  * The MCP handler is stateless: a fresh McpServer is built per request, so
  * any number of replicas can run behind a load balancer without sticky sessions.
  */
-export function createHttpApp(env: Env, deps: ServerDeps): HttpApp {
-  const { logger } = deps;
+export function createHttpApp(env: Env, deps: HttpDeps): HttpApp {
+  const { logger, oauth } = deps;
+  if (Boolean(oauth) === Boolean(deps.authkey)) throw new Error("createHttpApp needs exactly one of authkey or oauth");
   const publicHost = new URL(env.PUBLIC_BASE_URL).hostname;
 
   // DNS-rebinding protection: only these Host / Origin hostnames are accepted.
@@ -43,6 +71,7 @@ export function createHttpApp(env: Env, deps: ServerDeps): HttpApp {
     jsonLimit: env.HTTP_JSON_LIMIT,
   });
   app.disable("x-powered-by");
+  if (env.TRUST_PROXY > 0) app.set("trust proxy", env.TRUST_PROXY);
 
   // Access log: method, path, status, duration. Headers and bodies are never logged.
   app.use((req: Request, res: Response, next: NextFunction) => {
@@ -63,13 +92,56 @@ export function createHttpApp(env: Env, deps: ServerDeps): HttpApp {
     res.json({ status: "ok", server: SERVER_INFO.name, version: SERVER_INFO.version });
   });
 
-  const mcpHandler = createMcpHandler(() => createMcpServer({ ...deps, transport: "http" }), {
-    onerror: (error) => logger.error("mcp_handler_error", { error }),
-  });
+  const issuer = new URL(env.PUBLIC_BASE_URL).origin;
+  const resource = `${issuer}${MCP_PATH}`;
+  const metadataUrl = resourceMetadataUrl(issuer, MCP_PATH);
+
+  // One McpServer per request, bound to the caller's own Authkey account in OAuth mode.
+  const mcpHandler = createMcpHandler(
+    async (ctx) => {
+      if (!oauth) return createMcpServer({ logger, authkey: deps.authkey!, transport: "http" });
+      const customerId = (ctx.authInfo?.extra as AuthkeyAuthExtra | undefined)?.customerId;
+      if (!customerId) throw new Error("MCP request reached the handler without an authenticated customer");
+      return createMcpServer({
+        logger: logger.child({ customerId }),
+        authkey: await oauth.customers.apiFor(customerId),
+        transport: "http",
+        scopes: ctx.authInfo?.scopes ?? [],
+        account: { customerId, disconnect: () => oauth.customers.disconnect(customerId) },
+      });
+    },
+    { onerror: (error) => logger.error("mcp_handler_error", { error }) },
+  );
   const nodeHandler = toNodeHandler(mcpHandler, {
     onerror: (error) => logger.error("mcp_adapter_error", { error }),
   });
-  app.all(MCP_PATH, (req: Request, res: Response) => void nodeHandler(req, res, req.body));
+
+  // CORS for browser-based MCP clients (e.g. MCP Inspector). Only origins that passed the
+  // Origin check above get here, so the request origin is echoed back. No cookies are used.
+  app.use(MCP_PATH, (req: Request, res: Response, next: NextFunction) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      res.set({
+        "Access-Control-Allow-Origin": origin,
+        Vary: "Origin",
+        "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+        "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID",
+        "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id, MCP-Protocol-Version",
+        "Access-Control-Max-Age": "600",
+      });
+    }
+    if (req.method === "OPTIONS") return void res.status(204).end();
+    next();
+  });
+
+  if (oauth) {
+    app.use(createOAuthRouter({ issuer, resource, mcpPath: MCP_PATH, logger, ...oauth }));
+    app.all(MCP_PATH, ...mcpAuth({ tokens: oauth.tokens, resource, resourceMetadataUrl: metadataUrl }), (req: Request, res: Response) =>
+      void nodeHandler(req, res, req.body),
+    );
+  } else {
+    app.all(MCP_PATH, (req: Request, res: Response) => void nodeHandler(req, res, req.body));
+  }
 
   app.use((_req: Request, res: Response) => {
     res.status(404).json({ error: "not_found" });
@@ -91,7 +163,7 @@ export interface RunningHttpServer {
   close: () => Promise<void>;
 }
 
-export async function startHttpServer(env: Env, deps: ServerDeps): Promise<RunningHttpServer> {
+export async function startHttpServer(env: Env, deps: HttpDeps): Promise<RunningHttpServer> {
   const { app, mcpHandler } = createHttpApp(env, deps);
 
   const server = await new Promise<Server>((resolve, reject) => {

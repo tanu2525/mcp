@@ -2,6 +2,8 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { SERVER_INFO } from "../config/env.js";
 import type { AuthkeyApi } from "../services/authkey.service.js";
 import type { Logger } from "../utils/logger.js";
+import { requiredScope } from "../auth/scopes.js";
+import { registerConnectionTools } from "./tools/connection.tools.js";
 import { registerAccountTools } from "./tools/account.tools.js";
 import { registerContactTools } from "./tools/contacts.tools.js";
 import { registerEmailTools } from "./tools/email.tools.js";
@@ -21,6 +23,13 @@ export interface ToolDeps {
   logger: Logger;
   /** Authkey API bound to the current customer's account. */
   authkey: AuthkeyApi;
+  /**
+   * OAuth mode only: the scopes of the caller's access token. Unset in single-account
+   * mode (STDIO, AUTH_MODE=none), where every tool is available.
+   */
+  scopes?: readonly string[];
+  /** OAuth mode only: the connected customer, for disconnect_authkey. */
+  account?: { customerId: string; disconnect(): Promise<void> };
 }
 
 /** Everything a transport needs to build servers; the transport adds its own kind. */
@@ -42,6 +51,8 @@ export function createMcpServer(deps: ToolDeps): McpServer {
     { instructions: INSTRUCTIONS },
   );
 
+  if (deps.scopes) enforceScopes(server, deps.scopes);
+
   registerSystemTools(server, deps);
   registerAccountTools(server, deps);
   registerOtpTools(server, deps);
@@ -52,6 +63,35 @@ export function createMcpServer(deps: ToolDeps): McpServer {
   registerVoiceTools(server, deps);
   registerRcsTools(server, deps);
   registerContactTools(server, deps);
+  if (deps.account) registerConnectionTools(server, deps);
 
   return server;
+}
+
+/**
+ * Wraps every tool handler so it refuses to run without its scope. The HTTP layer already
+ * answers such calls with 403 insufficient_scope; this is a second, independent check.
+ */
+function enforceScopes(server: McpServer, granted: readonly string[]): void {
+  const register = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
+  (server as unknown as { registerTool: (...args: unknown[]) => unknown }).registerTool = (
+    name: unknown,
+    config: unknown,
+    handler: unknown,
+  ) => {
+    const missing = requiredScope(String(name)).filter((s) => !granted.includes(s));
+    const guarded = (...args: unknown[]) =>
+      missing.length
+        ? {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `This connection was not given permission for this action (needs ${missing.join(", ")}). Reconnect Authkey and allow it. (code: FORBIDDEN)`,
+              },
+            ],
+          }
+        : (handler as (...a: unknown[]) => unknown)(...args);
+    return register(name, config, guarded);
+  };
 }

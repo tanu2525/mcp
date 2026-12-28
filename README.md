@@ -4,7 +4,7 @@ Model Context Protocol (MCP) server for [Authkey](https://authkey.io): lets MCP-
 
 One server serves every client. There is no per-platform backend.
 
-> **Status: Phase 3 of 10.** Tools: `get_server_status`, the account tools (`check_balance`, `get_account_info`, `validate_authkey_credentials`) and OTP/2FA (`send_otp`, `verify_otp`). Default is **mock** mode (nothing is sent); `AUTHKEY_MODE=live` calls the real Authkey API for one account. OAuth and multi-customer support come in Phase 7.
+> **Status: Phase 7 of 10.** 21 tools across account, OTP, templates, SMS, WhatsApp, email, voice, RCS and contacts. Over HTTP, each customer connects their own Authkey account with OAuth 2.1 (`AUTH_MODE=oauth`); STDIO and local HTTP can use one account from `.env`. Default is **mock** mode (nothing is sent); `AUTHKEY_MODE=live` calls the real Authkey API.
 
 ## Stack
 
@@ -20,25 +20,37 @@ One server serves every client. There is no per-platform backend.
 
 ```
 src/
-  index.ts                  Entry point: picks transport, graceful shutdown
-  config/env.ts             Zod-validated environment, server identity
+  index.ts                    Entry point: transport, auth mode, graceful shutdown
+  config/env.ts               Zod-validated environment, server identity
+  auth/
+    oauth.server.ts           OAuth 2.1 authorization server: discovery, /register, /authorize, /token, /revoke, /disconnect
+    middleware.ts             /mcp protection: bearer token (MCP SDK) + per-tool scope check (403 insufficient_scope)
+    token.service.ts          Opaque access/refresh tokens (hashed at rest), rotation, replay detection, audience binding
+    clients.ts                Client ID Metadata Documents (with SSRF guard) and dynamic client registration
+    scopes.ts                 authkey:read / authkey:send / authkey:contacts, and which tool needs which
+    crypto.ts                 AES-256-GCM for stored Authkey keys, token hashing, PKCE
+    store.ts / mongo.store.ts Storage interface: in-memory (dev/tests) and MongoDB (production)
+    pages.ts                  Sign-in/consent and disconnect pages (no scripts, escaped, strict CSP)
+    rate-limit.ts             Per-IP limits on sign-in, registration and token endpoints
+    setup.ts                  Builds the OAuth layer from the environment
   mcp/
-    server.ts               McpServer factory (all tools/resources/prompts registered here)
-    tools/system.tools.ts   get_server_status
-    tools/account.tools.ts  check_balance
-    tools/result.ts         Shared success/error result helpers for all tools
+    server.ts                 McpServer factory: registers every tool; enforces token scopes in OAuth mode
+    tools/*.tools.ts          One file per area (account, otp, templates, sms, whatsapp, email, voice, rcs, contacts, connection)
+    tools/send-guard.ts       Shared send rules: duplicate guard, "submitted" output
+    tools/template-check.ts   Template lookup and variable checks before sending
+    transports/http.ts        Streamable HTTP (Express): /mcp, /health, OAuth routes, host/origin checks, access log
+    transports/stdio.ts       STDIO for local development
   services/
-    authkey.service.ts      AuthkeyApi interface + response parsers (shared by mock and live clients)
-    authkey.mock.ts         Mock AuthkeyApi returning documented response shapes
-    transports/http.ts      Streamable HTTP (Express): /mcp, /health, host/origin checks, access log
-    transports/stdio.ts     STDIO for local development
-  utils/logger.ts           JSON logs to stderr with secret redaction
-  utils/errors.ts           AppError + client-safe error mapping
-tests/                      Vitest suites
-scripts/test.mjs            Vitest launcher (fixes a Windows drive-letter-case bug; see Troubleshooting)
+    authkey.service.ts        AuthkeyApi interface + response parsers (shared by mock and live clients)
+    authkey.live.ts           Real Authkey HTTP client (one per customer key)
+    authkey.mock.ts           Mock AuthkeyApi returning documented response shapes
+    customer.service.ts       Connect / disconnect customers; Authkey client per customer
+  utils/                      Logger (redacts secrets), errors, validation
+tests/                        Vitest suites
+scripts/test.mjs              Vitest launcher (fixes a Windows drive-letter-case bug; see Troubleshooting)
 ```
 
-The server is **stateless**: a fresh `McpServer` is built per HTTP request from the factory, so replicas need no sticky sessions. Later phases pass the authenticated customer into that factory.
+The server is **stateless**: a fresh `McpServer` is built per HTTP request. In OAuth mode it is built for the customer the access token belongs to, with only that customer's Authkey client, so one customer can never reach another's account. Replicas need no sticky sessions (OAuth state lives in MongoDB).
 
 ## Setup
 
@@ -73,17 +85,79 @@ cp .env.example .env      # optional; defaults work for local use
 | `ALLOWED_HOSTS` | (empty) | Extra accepted `Host` hostnames, comma-separated |
 | `ALLOWED_ORIGINS` | (empty) | Extra accepted browser `Origin` hostnames |
 | `HTTP_JSON_LIMIT` | `1mb` | Max JSON body size |
+| `TRUST_PROXY` | `0` | Number of reverse proxies in front (so rate limits see the real client IP) |
+| `AUTHKEY_MODE` | `mock` | `mock` (nothing sent) or `live` (real Authkey API, real charges) |
+| `AUTHKEY_API_KEY` | (empty) | Single-account key for STDIO and `AUTH_MODE=none`. Never logged |
+| `AUTHKEY_TIMEOUT_MS` | `10000` | Timeout for Authkey calls |
+| `AUTH_MODE` | `none` | `none`: one account from `AUTHKEY_API_KEY`, no login (development only). `oauth`: every customer connects their own account. **Must be `oauth` in production** |
+| `AUTH_STORE` | `memory` | `memory` (lost on restart) or `mongo`. **Must be `mongo` in production** |
+| `MONGODB_URI` | (empty) | Required with `AUTH_STORE=mongo` |
+| `MONGODB_DB` | `authkey_mcp` | Database name |
+| `CREDENTIALS_ENCRYPTION_KEY` | (empty) | 32 random bytes, base64. Encrypts stored Authkey keys. Required with `AUTH_MODE=oauth`. Keep it in a secrets manager, never in the database. Generate: `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"` |
+| `ACCESS_TOKEN_TTL_SECONDS` | `3600` | Access token lifetime |
+| `REFRESH_TOKEN_TTL_SECONDS` | `2592000` | Refresh token lifetime (30 days) |
 
-Invalid values stop the server at startup with a message naming the variable.
+Invalid values stop the server at startup with a message naming the variable. With `NODE_ENV=production` the server also refuses to start unless `AUTH_MODE=oauth`, `AUTH_STORE=mongo` and `PUBLIC_BASE_URL` is `https://`.
 
 ## HTTP endpoints
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/mcp` | MCP Streamable HTTP endpoint |
+| `POST` | `/mcp` | MCP Streamable HTTP endpoint (needs a bearer token in OAuth mode) |
 | `GET` | `/health` | Liveness: `{"status":"ok","server":"authkey-mcp","version":"1.0.0"}` |
+| `GET` | `/.well-known/oauth-protected-resource[/mcp]` | OAuth mode: RFC 9728 resource metadata |
+| `GET` | `/.well-known/oauth-authorization-server` | OAuth mode: RFC 8414 server metadata |
+| `POST` | `/register` | OAuth mode: dynamic client registration (RFC 7591) |
+| `GET`/`POST` | `/authorize` | OAuth mode: sign-in and consent page |
+| `POST` | `/token` | OAuth mode: authorization code and refresh token grants |
+| `POST` | `/revoke` | OAuth mode: token revocation (RFC 7009) |
+| `GET`/`POST` | `/disconnect` | OAuth mode: delete your stored key and sign out every app |
 
 Requests whose `Host` is not the `PUBLIC_BASE_URL` host, a localhost name or listed in `ALLOWED_HOSTS` get `403` (DNS-rebinding protection). The same applies to browser `Origin` headers.
+
+## Authentication (OAuth 2.1)
+
+Authkey has no OAuth of its own, so this server is the authorization server for its own MCP endpoint (MCP authorization spec 2026-07-28). Authkey's existing login is not changed.
+
+**How a customer connects**
+
+1. They add `https://mcp.authkey.io/mcp` to their AI app (Claude, ChatGPT...).
+2. The app calls `/mcp`, gets `401` with `WWW-Authenticate: Bearer resource_metadata=...`, and reads the two discovery documents.
+3. The app identifies itself: with a **Client ID Metadata Document** (an https URL as `client_id`; preferred by the spec and by ChatGPT) or through **dynamic registration** (`POST /register`).
+4. The browser opens `/authorize`. The page shows which app is asking, where it will return to, and the permissions. The customer enters their **Authkey account email and API key**.
+5. The server checks the key with Authkey (`getbalance.php` must report that email; the same check as the Zendesk integration), stores the key **encrypted** (AES-256-GCM, key from `CREDENTIALS_ENCRYPTION_KEY`, bound to the account), and redirects back with a one-time code plus `state` and `iss`.
+6. The app exchanges the code (PKCE S256 verified) for an access token (1 hour) and a refresh token (30 days, single-use, rotated).
+7. Every `/mcp` request carries the access token. The server finds the customer and serves the request with **that customer's** Authkey key. The AI app never sees the key.
+
+**Rules enforced**
+
+- PKCE `S256` only; redirect URIs must match exactly and be https (or http on localhost).
+- `resource` must be this server's `/mcp` URL; tokens are bound to it and refused elsewhere.
+- Codes are single-use and expire in 5 minutes; a replayed code revokes the tokens it issued.
+- A replayed (already rotated) refresh token revokes the whole grant. A refresh can narrow scopes, never widen them.
+- Codes and tokens are stored only as SHA-256 hashes; client secrets too.
+- 5 wrong sign-ins end the attempt; sign-in, registration and token endpoints are rate-limited per IP.
+- Sign-in pages: no scripts, all values escaped, `frame-ancestors 'none'`, `no-store`.
+- Client ID Metadata Documents are fetched only over https, from public IP addresses, without redirects, up to 16 KB, and cached 5 minutes to 24 hours.
+
+**Scopes**
+
+| Scope | Allows |
+|---|---|
+| `authkey:read` | `check_balance`, `get_account_info`, `validate_authkey_credentials`, `get_templates`, `get_template`, `get_flash_call_status` |
+| `authkey:send` | every `send_*` tool, `send_otp`, `verify_otp` |
+| `authkey:contacts` | `add_contact`, `add_contacts` |
+
+The customer can untick permissions on the consent page. Calling a tool outside the granted scopes returns `403` with `WWW-Authenticate: Bearer error="insufficient_scope", scope="..."`, so the app can ask for more; tool handlers check again on their own.
+
+**Disconnecting**
+
+- In the AI app: ask it to disconnect Authkey (`disconnect_authkey` tool), or remove the connector (the app may call `/revoke`).
+- On the web: `/disconnect`, with the account email and API key.
+
+Disconnecting deletes the stored key and revokes every token of that customer, in every app.
+
+**Not done yet:** shared rate limits across several instances (Phase 9), and the DNS answer used by the metadata-document SSRF check is not pinned for the fetch itself (Phase 9).
 
 ## Tools
 
@@ -223,6 +297,13 @@ RCS templates mark their variables with square brackets. For `Hello [name], orde
 - **Input:** `mobile`, `country_code`, `template_name` (the `id` from `get_templates`, channel `rcs`), `sender_id` (optional: if omitted, looked up from the template list; if given, checked against it; if the name exists for several senders the tool asks you to choose), `variables`, `confirm_duplicate`.
 - **Upstream:** `POST https://console.authkey.io/restapi/bulkrcs_json.php`, body `{ version: "1.0", authkey, encrpt: "0", template_id: <name>, country_code, is_unicode: 0, sender, messages: [{ dest: [mobile], param: variables }] }`. This endpoint takes the key **in the body** (documented with no auth header); the body is never logged.
 
+### `disconnect_authkey`
+
+OAuth mode only. Deletes the stored Authkey key and signs out every AI app connected to the account.
+
+- **Input:** `confirmed` (must be `true`, after the user confirms).
+- **Output:** `{ "status": "disconnected" }`.
+
 ### `add_contact`
 
 Adds one contact to a contact list. Not charged, but it changes the account's data, so the client confirms first.
@@ -251,7 +332,16 @@ AUTHKEY_MODE=live
 AUTHKEY_API_KEY=your-authkey-from-the-dashboard
 ```
 
-The npm `start`/`dev` scripts load `.env` automatically. The key is never logged. Live mode serves a single account until OAuth (Phase 7). Automated tests always use mocks.
+The npm `start`/`dev` scripts load `.env` automatically. The key is never logged. This single-account setup is for STDIO (Claude Desktop) and local HTTP. For many customers use `AUTH_MODE=oauth` (below). Automated tests always use mocks.
+
+**Try OAuth locally** (memory store, mock Authkey, nothing sent):
+
+```
+AUTH_MODE=oauth
+CREDENTIALS_ENCRYPTION_KEY=<output of the generate command above>
+```
+
+Run `npm run dev:http`, connect MCP Inspector (`npm run inspector`, transport Streamable HTTP, URL `http://127.0.0.1:3000/mcp`) and follow its OAuth flow. On the sign-in page use email `demo@example.com` and any key of 8+ characters (the mock account). With `AUTHKEY_MODE=live` you sign in with your real Authkey email and key.
 
 ## Testing
 
@@ -259,7 +349,9 @@ The npm `start`/`dev` scripts load `.env` automatically. The key is never logged
 npm test
 ```
 
-Covers: server identity, tool discovery and schemas, structured output, unknown tools, HTTP health, 404s, Host/Origin rejection, MCP over HTTP, MCP over a spawned STDIO process, log redaction, error masking and env validation.
+Covers: server identity, tool discovery and schemas, structured output, every tool's validation and Authkey request format, template checks, duplicate guard, HTTP health, Host/Origin rejection, MCP over HTTP and STDIO, log redaction, error masking, env validation, and the full OAuth flow (discovery, registration, metadata documents, sign-in, PKCE, code replay, refresh rotation and replay, revocation, scopes and 403 step-up, disconnect, customer isolation, encryption at rest).
+
+The MongoDB store is verified separately against a real MongoDB server (not part of `npm test`, which needs no database).
 
 Manual check with MCP Inspector:
 
@@ -272,7 +364,11 @@ npx @modelcontextprotocol/inspector --cli node dist/index.js --transport=stdio -
 
 ```bash
 docker build -t authkey-mcp .
-docker run --rm -p 3000:3000 -e PUBLIC_BASE_URL=http://localhost:3000 authkey-mcp
+docker run --rm -p 3000:3000 \
+  -e PUBLIC_BASE_URL=https://mcp.authkey.io \
+  -e AUTH_MODE=oauth -e AUTH_STORE=mongo -e MONGODB_URI=mongodb://... \
+  -e CREDENTIALS_ENCRYPTION_KEY=... -e AUTHKEY_MODE=live -e TRUST_PROXY=1 \
+  authkey-mcp
 ```
 
 The container serves HTTP only. HTTPS terminates at the load balancer or reverse proxy in front of it.
@@ -281,6 +377,8 @@ The container serves HTTP only. HTTPS terminates at the load balancer or reverse
 
 - **Every test suite fails with `Cannot read properties of undefined (reading 'config')` on Windows.** The shell's working directory has a lowercase drive letter (`d:\…`), which makes Vitest load twice. Run tests through `npm test`, which normalizes the path. Calling `npx vitest` directly skips that fix.
 - **`403` from `/mcp` or `/health`.** The request's `Host` (or browser `Origin`) is not allowed. Set `PUBLIC_BASE_URL` to the public origin, or add the hostname to `ALLOWED_HOSTS` / `ALLOWED_ORIGINS`.
+- **Sign-in page says "The redirect address is not registered for this app".** The app sent a `redirect_uri` different from the one it registered; they must match exactly.
+- **`401 invalid_token` right after connecting.** The token was issued for another `resource` URL: `PUBLIC_BASE_URL` must be the exact public origin clients use.
 - **STDIO client shows garbage or disconnects.** Something wrote to stdout. All logging must go through `utils/logger.ts`, which writes to stderr.
 
 ## Roadmap
@@ -291,7 +389,7 @@ The container serves HTTP only. HTTPS terminates at the load balancer or reverse
 4. ✅ SMS and WhatsApp (`get_templates`, `send_sms`, `send_whatsapp_template`, `send_whatsapp`)
 5. ✅ Email, Voice and RCS (`send_email`, `send_voice`, `send_flash_call`, `get_flash_call_status`, `send_rcs`)
 6. ✅ Contacts (`add_contact`, `add_contacts`) and `get_template`. History, delivery reports and contact listing: no Authkey API exists.
-7. OAuth 2.1 and multi-customer authentication (MongoDB)
+7. ✅ OAuth 2.1 and multi-customer authentication (MongoDB, encrypted keys, scopes, disconnect)
 8. Resources and prompts
 9. Testing and security hardening
 10. Deployment and ChatGPT / Claude compatibility

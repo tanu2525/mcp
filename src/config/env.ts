@@ -31,12 +31,15 @@ const EnvSchema = z.object({
   /** Origins (hostnames) accepted for browser-based clients. Requests without an Origin header always pass. */
   ALLOWED_ORIGINS: csv,
 
+  /** Number of reverse proxies in front of the server (for the client IP used by rate limits). 0 = none. */
+  TRUST_PROXY: z.coerce.number().int().min(0).max(5).default(0),
+
   /** Upper bound on JSON request bodies. */
   HTTP_JSON_LIMIT: z.string().default("1mb"),
 
   /**
    * mock: no Authkey calls, nothing is sent (default).
-   * live: real Authkey API using AUTHKEY_API_KEY. Single-account mode until OAuth (Phase 7).
+   * live: real Authkey API: with AUTHKEY_API_KEY (STDIO, AUTH_MODE=none) or each customer's own key (AUTH_MODE=oauth).
    */
   AUTHKEY_MODE: z.enum(["mock", "live"]).default("mock"),
   /** Authkey account API key. Required when AUTHKEY_MODE=live. Never logged. */
@@ -45,9 +48,50 @@ const EnvSchema = z.object({
   AUTHKEY_API_BASE_URL: z.url().default("https://api.authkey.io"),
   AUTHKEY_CONSOLE_BASE_URL: z.url().default("https://console.authkey.io"),
   AUTHKEY_WEB_BASE_URL: z.url().default("https://authkey.io"),
+
+  /**
+   * HTTP authentication.
+   * none: one Authkey account from AUTHKEY_API_KEY, no login (local development only; refused in production).
+   * oauth: every customer connects their own Authkey account through OAuth 2.1 (production).
+   * STDIO always uses AUTHKEY_API_KEY.
+   */
+  AUTH_MODE: z.enum(["none", "oauth"]).default("none"),
+  /** Where OAuth clients, tokens and encrypted customer credentials are kept. memory is lost on restart. */
+  AUTH_STORE: z.enum(["memory", "mongo"]).default("memory"),
+  MONGODB_URI: z.string().trim().optional(),
+  MONGODB_DB: z.string().trim().min(1).default("authkey_mcp"),
+  /**
+   * 32-byte key (base64) that encrypts customer Authkey keys at rest (AES-256-GCM).
+   * Kept outside the database. Generate: node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+   */
+  CREDENTIALS_ENCRYPTION_KEY: z.string().trim().optional(),
+  ACCESS_TOKEN_TTL_SECONDS: z.coerce.number().int().min(60).max(86400).default(3600),
+  REFRESH_TOKEN_TTL_SECONDS: z.coerce.number().int().min(3600).max(90 * 86400).default(30 * 86400),
 }).superRefine((env, ctx) => {
-  if (env.AUTHKEY_MODE === "live" && !env.AUTHKEY_API_KEY) {
-    ctx.addIssue({ code: "custom", path: ["AUTHKEY_API_KEY"], message: "is required when AUTHKEY_MODE=live" });
+  if (env.AUTHKEY_MODE === "live" && env.AUTH_MODE === "none" && !env.AUTHKEY_API_KEY) {
+    ctx.addIssue({ code: "custom", path: ["AUTHKEY_API_KEY"], message: "is required when AUTHKEY_MODE=live and AUTH_MODE=none" });
+  }
+  if (env.NODE_ENV === "production" && env.AUTH_MODE !== "oauth") {
+    ctx.addIssue({ code: "custom", path: ["AUTH_MODE"], message: "must be oauth in production" });
+  }
+  if (env.AUTH_MODE === "oauth") {
+    const key = env.CREDENTIALS_ENCRYPTION_KEY ? Buffer.from(env.CREDENTIALS_ENCRYPTION_KEY, "base64") : undefined;
+    if (!key || key.length !== 32) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["CREDENTIALS_ENCRYPTION_KEY"],
+        message: "must be 32 random bytes, base64-encoded, when AUTH_MODE=oauth",
+      });
+    }
+    if (env.NODE_ENV === "production" && env.AUTH_STORE !== "mongo") {
+      ctx.addIssue({ code: "custom", path: ["AUTH_STORE"], message: "must be mongo in production" });
+    }
+    if (env.NODE_ENV === "production" && !env.PUBLIC_BASE_URL.startsWith("https://")) {
+      ctx.addIssue({ code: "custom", path: ["PUBLIC_BASE_URL"], message: "must be https:// in production (OAuth requires HTTPS)" });
+    }
+  }
+  if (env.AUTH_STORE === "mongo" && !env.MONGODB_URI) {
+    ctx.addIssue({ code: "custom", path: ["MONGODB_URI"], message: "is required when AUTH_STORE=mongo" });
   }
 });
 
