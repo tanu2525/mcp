@@ -9,6 +9,11 @@ import {
   parseSubmitResponse,
   parseTemplatesResponse,
   parseVerifyResponse,
+  parseConsoleReport,
+  type ConsoleReport,
+  type SendBulkSmsInput,
+  type SendBulkWhatsappInput,
+  type ReportQuery,
   type AuthkeyApi,
   type AuthkeyAccount,
   type AuthkeyTemplate,
@@ -40,6 +45,8 @@ export interface MockAuthkeyOptions {
   messageResponse?: unknown;
   /** Raw flashcall_status.php payload. Defaults to the documented example for the requested log ID. */
   flashCallStatusResponse?: unknown;
+  /** Raw report payload (WhatsApp, SMS, RCS). Defaults to a captured WhatsApp example. */
+  reportResponse?: unknown;
   /** If set, every call rejects with this error (simulates network/API failures). */
   failWith?: unknown;
   /** If set, only message sends and contact adds reject with this error; template lookups still work. */
@@ -182,6 +189,25 @@ export class MockAuthkeyApi implements AuthkeyApi {
 
   async sendRcs(input: SendRcsInput): Promise<MessageSubmission> {
     return this.submitMessage("sendRcs", input);
+  }
+
+  async sendBulkWhatsapp(input: SendBulkWhatsappInput): Promise<MessageSubmission> {
+    return this.submitMessage("sendBulkWhatsapp", input);
+  }
+
+  async sendBulkSms(input: SendBulkSmsInput): Promise<MessageSubmission> {
+    return this.submitMessage("sendBulkSms", input);
+  }
+
+  async getMessageReport(query: ReportQuery): Promise<ConsoleReport> {
+    this.calls.push({ method: "getMessageReport", input: query });
+    await this.simulate();
+    return parseConsoleReport(
+      this.options.reportResponse ?? {
+        success: true,
+        message: { total: 62, delivered: 23, failed: 12, sent: 2, read: 21, submitted: 0, optout: 4 },
+      },
+    );
   }
 
   private async submitMessage(method: string, input: unknown): Promise<MessageSubmission> {

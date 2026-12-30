@@ -2,18 +2,24 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { SERVER_INFO } from "../config/env.js";
 import type { AuthkeyApi } from "../services/authkey.service.js";
 import type { Logger } from "../utils/logger.js";
-import { requiredScope } from "../auth/scopes.js";
+import { SCOPES, requiredScope } from "../auth/scopes.js";
+import { registerPrompts } from "./prompts/index.js";
+import { registerAccountResources } from "./resources/account.resources.js";
 import { registerConnectionTools } from "./tools/connection.tools.js";
 import { registerAccountTools } from "./tools/account.tools.js";
+import { registerCampaignTools } from "./tools/campaign.tools.js";
 import { registerContactTools } from "./tools/contacts.tools.js";
 import { registerEmailTools } from "./tools/email.tools.js";
 import { registerOtpTools } from "./tools/otp.tools.js";
 import { registerRcsTools } from "./tools/rcs.tools.js";
+import { registerReportTools } from "./tools/report.tools.js";
 import { registerSystemTools } from "./tools/system.tools.js";
 import { registerSmsTools } from "./tools/sms.tools.js";
 import { registerTemplateTools } from "./tools/templates.tools.js";
 import { registerVoiceTools } from "./tools/voice.tools.js";
 import { registerWhatsappTools } from "./tools/whatsapp.tools.js";
+import type { SharedState } from "../auth/shared-state.js";
+import type { SendLimits } from "./tools/send-guard.js";
 
 export type TransportKind = "stdio" | "http";
 
@@ -29,7 +35,20 @@ export interface ToolDeps {
    */
   scopes?: readonly string[];
   /** OAuth mode only: the connected customer, for disconnect_authkey. */
-  account?: { customerId: string; disconnect(): Promise<void> };
+  account?: {
+    customerId: string;
+    /** Signs out the calling app only (revokes this grant's tokens). */
+    disconnect(): Promise<void>;
+    /** Web page where the customer can delete the stored key and sign out every app. */
+    disconnectAllUrl: string;
+  };
+  /**
+   * Shared state for the duplicate-send guard and send limits (MongoDB in production).
+   * Unset: a memory state per Authkey account (STDIO, tests).
+   */
+  state?: SharedState;
+  /** Charged-send limits per account. Unset: DEFAULT_SEND_LIMITS. */
+  sendLimits?: SendLimits;
 }
 
 /** Everything a transport needs to build servers; the transport adds its own kind. */
@@ -38,7 +57,10 @@ export type ServerDeps = Omit<ToolDeps, "transport">;
 const INSTRUCTIONS =
   "Authkey MCP server: tools for the Authkey communication platform (SMS, WhatsApp, Email, Voice, RCS). " +
   "Messaging tools can incur charges on the customer's Authkey account: confirm recipients and content with the user before sending. " +
-  "An API accepting a message means it was submitted, not delivered; check status tools before reporting delivery.";
+  "An API accepting a message means it was submitted, not delivered. Only flash calls have a per-message status; " +
+  "get_message_report gives account-wide totals for WhatsApp, SMS and RCS. Never claim that one particular message was delivered. " +
+  "Before sending a template, use get_template to see its text and the values it needs. " +
+  "Prompts such as send_customer_notification and create_whatsapp_campaign describe the safe step-by-step flows.";
 
 /**
  * Builds one McpServer instance. Both serving entries call this factory:
@@ -63,7 +85,13 @@ export function createMcpServer(deps: ToolDeps): McpServer {
   registerVoiceTools(server, deps);
   registerRcsTools(server, deps);
   registerContactTools(server, deps);
+  registerCampaignTools(server, deps);
+  registerReportTools(server, deps);
   if (deps.account) registerConnectionTools(server, deps);
+
+  // Resources expose account data, so they need read access; prompts are plain guidance.
+  if (!deps.scopes || deps.scopes.includes(SCOPES.read)) registerAccountResources(server, deps);
+  registerPrompts(server, deps);
 
   return server;
 }

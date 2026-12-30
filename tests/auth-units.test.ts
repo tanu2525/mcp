@@ -5,6 +5,7 @@ import { isAllowedRedirectUri, isMetadataDocumentUrl, isPrivateAddress } from ".
 import { CredentialCipher, pkceChallenge } from "../src/auth/crypto.js";
 import { escapeHtml } from "../src/auth/pages.js";
 import { RateLimiter } from "../src/auth/rate-limit.js";
+import { MemorySharedState } from "../src/auth/shared-state.js";
 import { ALL_SCOPES, TOOL_SCOPES, parseScopes, requiredScope } from "../src/auth/scopes.js";
 import { sameResource } from "../src/auth/token.service.js";
 import { loadEnv } from "../src/config/env.js";
@@ -128,11 +129,14 @@ describe("misc", () => {
     expect(escapeHtml(`<script>"x" & 'y'</script>`)).toBe("&lt;script&gt;&quot;x&quot; &amp; &#39;y&#39;&lt;/script&gt;");
   });
 
-  it("rate limits per key within a window", () => {
-    const limiter = new RateLimiter(2, 1000);
-    expect([limiter.hit("a", 0), limiter.hit("a", 10), limiter.hit("a", 20)]).toEqual([0, 0, 1]);
-    expect(limiter.hit("b", 20)).toBe(0);
-    expect(limiter.hit("a", 1001)).toBe(0);
+  it("rate limits per key within a window", async () => {
+    const state = new MemorySharedState();
+    const limiter = new RateLimiter(state, "t", 2, 1000);
+    expect([await limiter.hit("a", 0), await limiter.hit("a", 10), await limiter.hit("a", 20)]).toEqual([0, 0, 1]);
+    expect(await limiter.hit("b", 20)).toBe(0);
+    expect(await limiter.hit("a", 1001)).toBe(0);
+    // Limiters with different names do not share counts.
+    expect(await new RateLimiter(state, "other", 2, 1000).hit("a", 20)).toBe(0);
   });
 });
 
@@ -155,7 +159,9 @@ describe("environment rules", () => {
     expect(issues({ ...prod, AUTH_STORE: "mongo", MONGODB_URI: "mongodb://db/x", PUBLIC_BASE_URL: "http://mcp.authkey.io" })).toMatch(
       /PUBLIC_BASE_URL: must be https/,
     );
-    expect(issues({ ...prod, AUTH_STORE: "mongo", MONGODB_URI: "mongodb://db/x", PUBLIC_BASE_URL: "https://mcp.authkey.io" })).toBe("");
+    const good = { ...prod, AUTH_STORE: "mongo", MONGODB_URI: "mongodb://db/x", PUBLIC_BASE_URL: "https://mcp.authkey.io" };
+    expect(issues(good)).toMatch(/AUTHKEY_MODE: must be live in production/);
+    expect(issues({ ...good, AUTHKEY_MODE: "live" })).toBe("");
   });
 
   it("needs a 32-byte encryption key for OAuth", () => {

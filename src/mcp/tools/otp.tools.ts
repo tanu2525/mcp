@@ -4,6 +4,7 @@ import { OTP_CHANNELS, type SendOtpInput } from "../../services/authkey.service.
 import { CountryCode, EmailAddress, LogId, MobileNumber, TemplateId, maskRecipient } from "../../utils/validation.js";
 import type { ToolDeps } from "../server.js";
 import { toolError, toolSuccess } from "./result.js";
+import { checkSendLimit } from "./send-guard.js";
 
 const Channel = z
   .enum(OTP_CHANNELS)
@@ -79,6 +80,8 @@ export function registerOtpTools(server: McpServer, deps: ToolDeps): void {
           : { channel: args.channel, templateId: args.template_id, mobile: args.mobile!, countryCode: args.country_code! };
       const recipient = maskRecipient(input.channel === "email" ? input.email : `${input.countryCode}${input.mobile}`);
 
+      const limited = await checkSendLimit(deps, "send_otp");
+      if (limited) return limited;
       try {
         const result = await deps.authkey.sendOtp(input);
         deps.logger.info("otp_submitted", { channel: args.channel, recipient, logId: result.logId });

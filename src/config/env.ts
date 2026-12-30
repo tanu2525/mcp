@@ -48,6 +48,13 @@ const EnvSchema = z.object({
   AUTHKEY_API_BASE_URL: z.url().default("https://api.authkey.io"),
   AUTHKEY_CONSOLE_BASE_URL: z.url().default("https://console.authkey.io"),
   AUTHKEY_WEB_BASE_URL: z.url().default("https://authkey.io"),
+  AUTHKEY_NAPI_BASE_URL: z.url().default("https://napi.authkey.io"),
+  /**
+   * Console login of the AUTHKEY_API_KEY account, for get_message_report (its endpoints
+   * do not take the API key). Only ever used with that key, never for another customer.
+   */
+  AUTHKEY_CONSOLE_USER_ID: z.string().trim().regex(/^\d*$/, "must be digits only").optional(),
+  AUTHKEY_CONSOLE_TOKEN: z.string().trim().optional(),
 
   /**
    * HTTP authentication.
@@ -67,12 +74,28 @@ const EnvSchema = z.object({
   CREDENTIALS_ENCRYPTION_KEY: z.string().trim().optional(),
   ACCESS_TOKEN_TTL_SECONDS: z.coerce.number().int().min(60).max(86400).default(3600),
   REFRESH_TOKEN_TTL_SECONDS: z.coerce.number().int().min(3600).max(90 * 86400).default(30 * 86400),
+
+  /** MCP requests per minute for one customer (per client IP when AUTH_MODE=none). */
+  MCP_REQUESTS_PER_MINUTE: z.coerce.number().int().min(1).max(10000).default(120),
+  /** Charged sends (SMS, WhatsApp, Email, Voice, RCS, OTP) per minute for one account. */
+  SEND_LIMIT_PER_MINUTE: z.coerce.number().int().min(1).max(10000).default(30),
+  /** Charged sends per UTC day for one account. */
+  SEND_LIMIT_PER_DAY: z.coerce.number().int().min(1).max(1_000_000).default(1000),
 }).superRefine((env, ctx) => {
   if (env.AUTHKEY_MODE === "live" && env.AUTH_MODE === "none" && !env.AUTHKEY_API_KEY) {
     ctx.addIssue({ code: "custom", path: ["AUTHKEY_API_KEY"], message: "is required when AUTHKEY_MODE=live and AUTH_MODE=none" });
   }
+  if (Boolean(env.AUTHKEY_CONSOLE_USER_ID) !== Boolean(env.AUTHKEY_CONSOLE_TOKEN)) {
+    ctx.addIssue({ code: "custom", path: ["AUTHKEY_CONSOLE_TOKEN"], message: "must be set together with AUTHKEY_CONSOLE_USER_ID" });
+  } else if (env.AUTHKEY_CONSOLE_TOKEN && !env.AUTHKEY_API_KEY) {
+    ctx.addIssue({ code: "custom", path: ["AUTHKEY_API_KEY"], message: "is required with AUTHKEY_CONSOLE_TOKEN: it says which account the token belongs to" });
+  }
   if (env.NODE_ENV === "production" && env.AUTH_MODE !== "oauth") {
     ctx.addIssue({ code: "custom", path: ["AUTH_MODE"], message: "must be oauth in production" });
+  }
+  if (env.NODE_ENV === "production" && env.AUTHKEY_MODE !== "live") {
+    // In mock mode any key paired with the demo email signs in.
+    ctx.addIssue({ code: "custom", path: ["AUTHKEY_MODE"], message: "must be live in production" });
   }
   if (env.AUTH_MODE === "oauth") {
     const key = env.CREDENTIALS_ENCRYPTION_KEY ? Buffer.from(env.CREDENTIALS_ENCRYPTION_KEY, "base64") : undefined;
@@ -106,6 +129,12 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
     throw new Error(`Invalid environment configuration:\n${details}`);
   }
   return result.data;
+}
+
+/** The console login, but only for the API key it belongs to: other customers must never act with it. */
+export function consoleLoginFor(env: Env, apiKey: string): { userId: string; token: string } | undefined {
+  const { AUTHKEY_API_KEY: owner, AUTHKEY_CONSOLE_USER_ID: userId, AUTHKEY_CONSOLE_TOKEN: token } = env;
+  return owner && apiKey === owner && userId && token ? { userId, token } : undefined;
 }
 
 export const SERVER_INFO = {

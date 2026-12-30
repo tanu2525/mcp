@@ -15,8 +15,8 @@ export const ALL_SCOPES: Scope[] = [SCOPES.read, SCOPES.send, SCOPES.contacts];
 
 /** Shown on the consent page. */
 export const SCOPE_LABELS: Record<Scope, string> = {
-  "authkey:read": "See your balance, account email and templates",
-  "authkey:send": "Send SMS, WhatsApp, email, voice and RCS messages and OTPs (charged to your account)",
+  "authkey:read": "See your balance, account email, templates and message reports",
+  "authkey:send": "Send SMS, WhatsApp, email, voice and RCS messages, SMS and WhatsApp campaigns and OTPs (charged to your account)",
   "authkey:contacts": "Add contacts to your contact lists",
 };
 
@@ -30,6 +30,9 @@ export const TOOL_SCOPES: Record<string, Scope | null> = {
   get_templates: SCOPES.read,
   get_template: SCOPES.read,
   get_flash_call_status: SCOPES.read,
+  get_message_report: SCOPES.read,
+  create_whatsapp_campaign: SCOPES.send,
+  create_sms_campaign: SCOPES.send,
   send_otp: SCOPES.send,
   verify_otp: SCOPES.send,
   send_sms: SCOPES.send,

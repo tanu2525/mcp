@@ -1,7 +1,7 @@
 import type { NextFunction, Request, RequestHandler, Response } from "express";
 import { requireBearerAuth } from "@modelcontextprotocol/express";
 import type { AuthInfo } from "@modelcontextprotocol/server";
-import { requiredScope, type Scope } from "./scopes.js";
+import { SCOPES, requiredScope, type Scope } from "./scopes.js";
 import type { TokenService } from "./token.service.js";
 
 /**
@@ -9,7 +9,7 @@ import type { TokenService } from "./token.service.js";
  *
  * 1. requireBearerAuth (MCP SDK): a valid, unexpired access token issued for THIS
  *    resource, else 401 with WWW-Authenticate pointing at the resource metadata.
- * 2. requireToolScopes: a tools/call for a tool whose scope the token lacks gets
+ * 2. requireToolScopes: a tools/call (or resources/read) whose scope the token lacks gets
  *    403 insufficient_scope, so the client can ask the user for more access (step-up).
  *    Tool handlers check the scope again (defence in depth).
  */
@@ -36,6 +36,8 @@ export function requireToolScopes(resourceMetadataUrl: string): RequestHandler {
       if (msg?.method === "tools/call" && typeof msg.params?.name === "string") {
         for (const s of requiredScope(msg.params.name)) needed.add(s);
       }
+      // Resources are account data (balance, profile, templates).
+      if (msg?.method === "resources/read") needed.add(SCOPES.read);
     }
     const missing = [...needed].filter((s) => !auth.scopes.includes(s));
     if (!missing.length) return next();

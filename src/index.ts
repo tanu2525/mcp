@@ -1,4 +1,4 @@
-import { loadEnv, SERVER_INFO } from "./config/env.js";
+import { consoleLoginFor, loadEnv, SERVER_INFO } from "./config/env.js";
 import { createLogger } from "./utils/logger.js";
 import { MockAuthkeyApi } from "./services/authkey.mock.js";
 import { LiveAuthkeyApi } from "./services/authkey.live.js";
@@ -23,18 +23,21 @@ async function main(): Promise<void> {
   const transport = resolveTransport(process.argv.slice(2));
   const logger = createLogger(env.LOG_LEVEL, { service: SERVER_INFO.name, transport });
 
-  // Builds an Authkey client for one API key: the real API in live mode, mock data otherwise.
   const apiFactory: AuthkeyApiFactory =
     env.AUTHKEY_MODE === "live"
-      ? (apiKey) =>
-          new LiveAuthkeyApi({
+      ? (apiKey) => {
+          const consoleLogin = consoleLoginFor(env, apiKey);
+          return new LiveAuthkeyApi({
             apiKey,
             logger,
             timeoutMs: env.AUTHKEY_TIMEOUT_MS,
             apiBaseUrl: env.AUTHKEY_API_BASE_URL,
             consoleBaseUrl: env.AUTHKEY_CONSOLE_BASE_URL,
             webBaseUrl: env.AUTHKEY_WEB_BASE_URL,
-          })
+            napiBaseUrl: env.AUTHKEY_NAPI_BASE_URL,
+            ...(consoleLogin ? { console: consoleLogin } : {}),
+          });
+        }
       : () => new MockAuthkeyApi();
   if (env.AUTHKEY_MODE === "live") {
     logger.warn("authkey_live_mode", { detail: "Tools call the real Authkey API. Messages are sent and charged." });
@@ -64,8 +67,17 @@ async function main(): Promise<void> {
       httpDeps = { logger, oauth };
       closeStore = () => oauth.store.close();
     } else {
+      // Without login, anyone who can reach the port acts with AUTHKEY_API_KEY: loopback only.
+      if (!["127.0.0.1", "localhost", "::1"].includes(env.HTTP_HOST)) {
+        throw new Error(`AUTH_MODE=none serves one Authkey account without login, so HTTP_HOST must be a loopback address (got ${env.HTTP_HOST}). Use AUTH_MODE=oauth to listen publicly.`);
+      }
       logger.warn("auth_disabled", { detail: "AUTH_MODE=none: one Authkey account, no login. Local development only." });
       httpDeps = { logger, authkey: singleAccount() };
+    }
+    if (env.NODE_ENV === "production" && env.TRUST_PROXY === 0) {
+      logger.warn("trust_proxy_unset", {
+        detail: "TRUST_PROXY=0: behind a load balancer every visitor shares its IP, so per-IP sign-in limits would apply to everyone together. Set TRUST_PROXY to the number of proxies.",
+      });
     }
     const http = await startHttpServer(env, httpDeps);
     shutdown = async () => {
@@ -91,12 +103,18 @@ async function main(): Promise<void> {
     }, 10_000);
     force.unref();
     shutdown()
-      .then(() => process.exit(0))
+      .then(() => process.exit(signal === "uncaughtException" ? 1 : 0))
       .catch((error: unknown) => {
         logger.error("shutdown_failed", { error });
         process.exit(1);
       });
   };
+
+  process.on("unhandledRejection", (reason) => logger.error("unhandled_rejection", { error: reason }));
+  process.on("uncaughtException", (error) => {
+    logger.error("uncaught_exception", { error });
+    stop("uncaughtException");
+  });
   process.on("SIGINT", () => stop("SIGINT"));
   process.on("SIGTERM", () => stop("SIGTERM"));
 }

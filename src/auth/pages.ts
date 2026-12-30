@@ -75,8 +75,10 @@ export function consentPage(p: ConsentPageInput): string {
   return layout(
     "Connect your Authkey account",
     `<h1>Connect your Authkey account</h1>
-<p class="muted"><strong>${escapeHtml(p.clientName)}</strong> wants to use your Authkey account.
-After you approve, you will be sent back to <code>${escapeHtml(p.redirectHost)}</code>.</p>
+<p class="muted">An app calling itself <strong>${escapeHtml(p.clientName)}</strong> wants to use your Authkey account.
+The app chose this name itself; it is not verified.</p>
+<p>After you approve, you will be sent to <strong><code>${escapeHtml(p.redirectHost)}</code></strong>.
+Only continue if that is the app you are connecting (for example claude.ai or chatgpt.com).</p>
 ${p.loopbackRedirect ? `<div class="warn">This app runs on your own computer (<code>${escapeHtml(p.redirectHost)}</code>). Only continue if you started this connection yourself.</div>` : ""}
 ${p.error ? `<div class="error">${escapeHtml(p.error)}</div>` : ""}
 <form method="post" action="/authorize" autocomplete="off">

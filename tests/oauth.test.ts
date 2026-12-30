@@ -25,6 +25,7 @@ const ENC_KEY = randomBytes(32).toString("base64");
 const ACCOUNTS: Record<string, { email: string; balance: number }> = {
   KEY_alice_0001: { email: "alice@example.com", balance: 111 },
   KEY_bob_000002: { email: "bob@example.com", balance: 222 },
+  KEY_alice_rotated: { email: "alice@example.com", balance: 111 },
 };
 
 let server: RunningHttpServer | undefined;
@@ -334,13 +335,36 @@ describe("sign-in and tokens", () => {
       [{ resource: "https://other.example/mcp" }, "invalid_target"],
       [{ scope: "openid profile" }, "invalid_scope"],
     ];
+    // Shown as a page, not redirected: anyone can register a client, so redirecting before the
+    // user interacted would make this server an open redirector.
     for (const [params, error] of cases) {
       const r = await openAuthorize(base, id, params);
-      expect(r.res.status, JSON.stringify(params)).toBe(302);
-      const location = new URL(r.res.headers.get("location")!);
-      expect(location.searchParams.get("error"), JSON.stringify(params)).toBe(error);
-      expect(location.searchParams.get("iss")).toBe(ISSUER);
+      expect(r.res.status, JSON.stringify(params)).toBe(400);
+      expect(r.res.headers.get("location")).toBeNull();
+      expect(r.html, JSON.stringify(params)).toContain(error);
     }
+  });
+
+  it("labels the app name as unverified and names the redirect host", async () => {
+    const { base } = await start();
+    const client = await register(base);
+    const page = await openAuthorize(base, client.body.client_id!);
+    expect(page.html).toContain("not verified");
+    expect(page.html).toContain("client.example");
+  });
+
+  it("answers malformed Basic client credentials with 401, not 500", async () => {
+    const { base } = await start();
+    const res = await fetch(`${base}/token`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Authorization: `Basic ${Buffer.from("%E0%A4%A:secret").toString("base64")}`,
+      },
+      body: new URLSearchParams({ grant_type: "authorization_code", code: "x", code_verifier: "y", redirect_uri: REDIRECT }),
+    });
+    expect(res.status).toBe(401);
+    expect(((await res.json()) as { error: string }).error).toBe("invalid_client");
   });
 
   it("checks PKCE, client and one-time use of codes", async () => {
@@ -454,6 +478,14 @@ describe("scopes", () => {
     expect(challenge).toContain('scope="authkey:send"');
     expect(challenge).toContain("resource_metadata=");
     expect((await rawCall(base, t.access_token!, "add_contact")).status).toBe(403);
+    const sendOnly = await connectAccount(base, "KEY_alice_0001", ["authkey:send"]);
+    const readRes = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${sendOnly.access_token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "resources/read", params: { uri: "authkey://account/balance" } }),
+    });
+    expect(readRes.status).toBe(403);
+    expect(readRes.headers.get("www-authenticate")).toContain('scope="authkey:read"');
 
     const client = await mcpClient(base, t.access_token!);
     expect((await client.callTool({ name: "check_balance", arguments: {} })).isError).toBeFalsy();
@@ -463,19 +495,32 @@ describe("scopes", () => {
 });
 
 describe("disconnect", () => {
-  it("disconnect_authkey deletes the key and signs every app out", async () => {
+  it("disconnect_authkey signs out only the calling app", async () => {
     const { base, store } = await start();
     const first = await connectAccount(base, "KEY_alice_0001");
     const second = await connectAccount(base, "KEY_alice_0001");
     const client = await mcpClient(base, first.access_token!);
     const r = await client.callTool({ name: "disconnect_authkey", arguments: { confirmed: true } });
-    expect(r.structuredContent).toEqual({ status: "disconnected" });
+    expect(r.structuredContent).toEqual({ status: "disconnected", disconnect_all_url: `${ISSUER}/disconnect` });
     await client.close();
 
-    expect(await store.findCustomerByEmail("alice@example.com")).toBeUndefined();
-    for (const t of [first, second]) expect((await rawCall(base, t.access_token!, "check_balance")).status).toBe(401);
-    const refresh = await token(base, { grant_type: "refresh_token", refresh_token: second.refresh_token!, client_id: second.clientId });
+    expect((await rawCall(base, first.access_token!, "check_balance")).status).toBe(401);
+    const refresh = await token(base, { grant_type: "refresh_token", refresh_token: first.refresh_token!, client_id: first.clientId });
     expect(refresh.body.error).toBe("invalid_grant");
+    // The other app and the stored key are untouched.
+    expect((await rawCall(base, second.access_token!, "check_balance")).status).toBe(200);
+    expect(await store.findCustomerByEmail("alice@example.com")).toBeDefined();
+  });
+
+  it("signing in with a different key for the same account signs earlier apps out", async () => {
+    const { base, store } = await start();
+    const first = await connectAccount(base, "KEY_alice_0001");
+    const same = await connectAccount(base, "KEY_alice_0001");
+    expect((await rawCall(base, first.access_token!, "check_balance")).status).toBe(200); // same key: no change
+    const rotated = await connectAccount(base, "KEY_alice_rotated");
+    for (const t of [first, same]) expect((await rawCall(base, t.access_token!, "check_balance")).status).toBe(401);
+    expect((await rawCall(base, rotated.access_token!, "check_balance")).status).toBe(200);
+    expect((await store.findCustomerByEmail("alice@example.com"))?.keyHash).toBe(sha256("KEY_alice_rotated"));
   });
 
   it("the disconnect page needs the account's own key", async () => {

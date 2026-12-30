@@ -36,6 +36,12 @@ export interface AuthkeyApi {
   getFlashCallStatus(logId: string): Promise<FlashCallStatus>;
   /** RCS template message to one number (restapi/bulkrcs_json.php). */
   sendRcs(input: SendRcsInput): Promise<MessageSubmission>;
+  /** One WhatsApp template to up to 200 numbers (restapi/requestjson_v2.0.php). */
+  sendBulkWhatsapp(input: SendBulkWhatsappInput): Promise<MessageSubmission>;
+  /** One SMS template to many numbers (restapi/bulksms_json.php). */
+  sendBulkSms(input: SendBulkSmsInput): Promise<MessageSubmission>;
+  /** Account-wide message totals of one channel for a date range. */
+  getMessageReport(query: ReportQuery): Promise<ConsoleReport>;
 }
 
 export interface SendEmailInput {
@@ -76,6 +82,27 @@ export interface SendRcsInput {
   /** Sender (bot) ID the template belongs to. */
   senderId: string;
   variables: Record<string, string>;
+}
+
+export interface SendBulkWhatsappInput {
+  countryCode: string;
+  /** WhatsApp template WID. */
+  templateId: string;
+  /** Numbers without country code, each with its body values by position ("1", "2"...). */
+  recipients: Array<{ mobile: string; bodyValues: Record<string, string> }>;
+  /** Media header, the same for every recipient. */
+  header?: { url: string; fileName?: string };
+}
+
+export interface SendBulkSmsInput {
+  countryCode: string;
+  senderId: string;
+  /** DLT principal entity ID (pe_id). */
+  entityId: string;
+  /** DLT template ID, not the Authkey SID. */
+  dltTemplateId: string;
+  /** Final text per number, with the template values already filled in. */
+  messages: Array<{ mobile: string; text: string }>;
 }
 
 export interface FlashCallStatus {
@@ -534,4 +561,73 @@ export function parseFlashCallStatusResponse(raw: unknown, logId: string): Flash
   add("callStartTime", row.call_start_time);
   add("callEndTime", row.call_end_time);
   return result;
+}
+
+// ---------------------------------------------------------------- console reports
+
+export const REPORT_CHANNELS = ["whatsapp", "sms", "rcs"] as const;
+export type ReportChannel = (typeof REPORT_CHANNELS)[number];
+/** Dates are YYYY-MM-DD, both included. */
+export interface ReportQuery {
+  channel: ReportChannel;
+  dateFrom: string;
+  dateTo: string;
+}
+
+export type ReportRow = Record<string, string | number | boolean>;
+export interface ConsoleReport {
+  /** Numeric summary fields, e.g. { total: 62, delivered: 23 }. */
+  totals: Record<string, number>;
+  rows: ReportRow[];
+}
+
+/**
+ * Response of the console report endpoints. Seen for whatsapp_report.php:
+ *   { "success": true, "message": { "total": 62, "delivered": 23, ... } }
+ * No sample exists for the RCS report, so a summary object and a
+ * list of rows are both read, under the usual keys.
+ */
+export function parseConsoleReport(raw: unknown): ConsoleReport {
+  const obj = isRecord(raw) ? raw : {};
+  const text = safeUpstreamMessage(obj.message ?? obj.msg ?? obj.error);
+  if (text && /\bno\s+(data|records?|results?)\b/i.test(text)) return { totals: {}, rows: [] };
+  if (obj.success === false || obj.status === false || /^(false|error|fail(ed|ure)?)$/i.test(String(obj.status ?? ""))) {
+    throw new AppError(
+      "UPSTREAM_ERROR",
+      `Authkey could not return the report${text ? `: ${text}` : ""}. If this keeps happening, the console token may have expired.`,
+      { internalMessage: "console report reported failure" },
+    );
+  }
+
+  const payload = [raw, obj.message, obj.data, obj.result, obj.results, obj.report].find(
+    (v, i) => Array.isArray(v) || (i > 0 && isRecord(v)),
+  );
+  if (Array.isArray(payload)) return { totals: {}, rows: toRows(payload) };
+  if (isRecord(payload)) {
+    const totals: Record<string, number> = {};
+    for (const [key, value] of Object.entries(payload)) {
+      const n = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
+      if (Number.isFinite(n) && !SECRET_FIELD.test(key)) totals[key] = n;
+    }
+    const nested = Object.values(payload).find(Array.isArray);
+    if (nested || Object.keys(totals).length) return { totals, rows: nested ? toRows(nested) : [] };
+  }
+  throw new AppError("UPSTREAM_ERROR", "Authkey returned an unexpected report response.", {
+    internalMessage: `console report had no summary or rows (keys: ${Object.keys(obj).slice(0, 20).join(", ")})`,
+  });
+}
+
+const SECRET_FIELD = /token|authkey|api_?key|password|secret|^user_?id$/i;
+
+/** Keeps scalar fields only, without credentials. */
+function toRows(list: unknown[]): ReportRow[] {
+  return list.filter(isRecord).map((item) => {
+    const row: ReportRow = {};
+    for (const [key, value] of Object.entries(item)) {
+      if (SECRET_FIELD.test(key)) continue;
+      if (typeof value === "string") row[key] = truncate(safeText(value), 500);
+      else if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) row[key] = value;
+    }
+    return row;
+  });
 }

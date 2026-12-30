@@ -50,12 +50,21 @@ export class CustomerService {
 
   async connect(apiKey: string, email: string): Promise<CustomerRecord> {
     const wanted = await this.verifyOwnership(apiKey, email);
+    const keyHash = sha256(apiKey);
+    const previous = await this.store.findCustomerByEmail(wanted);
     const customer = await this.store.upsertCustomer(wanted, {
       encryptedKey: this.cipher.encrypt(apiKey, aad(wanted)),
-      keyHash: sha256(apiKey),
+      keyHash,
       newCustomerId: newId(),
     });
     this.cache.delete(customer.customerId);
+    if (previous && previous.keyHash !== keyHash) {
+      // A different key for the same account: apps connected with the old key must not
+      // silently start acting with the new one. Sign them out; the caller then issues
+      // tokens for this sign-in only.
+      await this.store.revokeCustomer(customer.customerId);
+      this.logger.warn("customer_key_changed", { customerId: customer.customerId, detail: "Earlier connections were signed out." });
+    }
     this.logger.info("customer_connected", { customerId: customer.customerId });
     return customer;
   }

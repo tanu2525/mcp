@@ -36,6 +36,8 @@ export interface Grant {
 /** Extra fields this server puts on AuthInfo for the MCP handler. */
 export interface AuthkeyAuthExtra extends Record<string, unknown> {
   customerId: string;
+  /** The grant (one sign-in by one app) the token belongs to. */
+  familyId: string;
 }
 
 export class TokenService implements OAuthTokenVerifier {
@@ -86,7 +88,7 @@ export class TokenService implements OAuthTokenVerifier {
     if (!record || record.kind !== "access" || record.revoked || record.expiresAt.getTime() <= Date.now()) {
       throw new OAuthError(OAuthErrorCode.InvalidToken, "The access token is invalid, expired or revoked.");
     }
-    const extra: AuthkeyAuthExtra = { customerId: record.customerId };
+    const extra: AuthkeyAuthExtra = { customerId: record.customerId, familyId: record.familyId };
     return {
       token,
       clientId: record.clientId,

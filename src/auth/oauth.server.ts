@@ -7,6 +7,7 @@ import { isLoopbackRedirect, type ClientRegistry } from "./clients.js";
 import { newId, newSecret, pkceChallenge, safeEqual, sha256 } from "./crypto.js";
 import { consentPage, disconnectPage, messagePage, sendPage } from "./pages.js";
 import { RateLimiter } from "./rate-limit.js";
+import type { SharedState } from "./shared-state.js";
 import { ALL_SCOPES, parseScopes, type Scope } from "./scopes.js";
 import type { AuthStore, ClientRecord, PendingAuthorization } from "./store.js";
 import { sameResource, type TokenService } from "./token.service.js";
@@ -40,6 +41,8 @@ export interface OAuthServerOptions {
   tokens: TokenService;
   customers: CustomerService;
   logger: Logger;
+  /** Backs the rate limits: MongoDB in production, so limits hold across instances. */
+  state: SharedState;
 }
 
 const PENDING_TTL_MS = 10 * 60 * 1000;
@@ -73,9 +76,12 @@ export function authorizationServerMetadata(issuer: string) {
 export function createOAuthRouter(o: OAuthServerOptions): Router {
   const router = express.Router();
   const form = express.urlencoded({ extended: false, limit: "16kb", parameterLimit: 50 });
-  const signInLimiter = new RateLimiter(30, 15 * 60 * 1000);
-  const registerLimiter = new RateLimiter(20, 60 * 60 * 1000);
-  const tokenLimiter = new RateLimiter(120, 60 * 1000);
+  // Per client IP. Sign-in pages are opened from users' browsers; /register and /token are
+  // called from AI platforms' servers on behalf of all their users, so those limits are high.
+  // Codes and tokens are 256-bit random values, so the token limit is not what stops guessing.
+  const signInLimiter = new RateLimiter(o.state, "signin", 30, 15 * 60 * 1000);
+  const registerLimiter = new RateLimiter(o.state, "register", 300, 60 * 60 * 1000);
+  const tokenLimiter = new RateLimiter(o.state, "token", 1200, 60 * 1000);
   const oauthTooMany = (_req: Request, res: Response) =>
     void res.status(429).json({ error: "too_many_requests", error_description: "Too many requests. Try again later." });
   const pageTooMany = (_req: Request, res: Response) =>
@@ -142,8 +148,12 @@ export function createOAuthRouter(o: OAuthServerOptions): Router {
       return sendPage(res, 400, messagePage("Cannot connect", "The redirect address is not registered for this app."));
     }
     const state = str(q.state);
-    const fail = (error: string, description: string) =>
-      redirectTo(res, redirectUri, { error, error_description: description, state, iss: o.issuer });
+    // Malformed requests get an error page, not a redirect: anyone can register a client, so
+    // redirecting before the user has interacted would make this an open redirector (RFC 9700 4.11.2).
+    const fail = (error: string, description: string) => {
+      o.logger.warn("oauth_authorize_rejected", { clientId: client.clientId, error });
+      return sendPage(res, 400, messagePage("Cannot connect", `${description} (${error})`));
+    };
 
     if (str(q.response_type) !== "code") return fail("unsupported_response_type", "Only response_type=code is supported.");
     const challenge = str(q.code_challenge);
@@ -369,10 +379,15 @@ async function authenticateClient(req: Request, clients: ClientRegistry): Promis
     const decoded = Buffer.from(header.slice(6), "base64").toString("utf8");
     const sep = decoded.indexOf(":");
     if (sep < 0) throw new OAuthError(OAuthErrorCode.InvalidClient, "Malformed client credentials.");
-    const headerId = decodeURIComponent(decoded.slice(0, sep));
+    let headerId: string;
+    try {
+      headerId = decodeURIComponent(decoded.slice(0, sep));
+      secret = decodeURIComponent(decoded.slice(sep + 1));
+    } catch {
+      throw new OAuthError(OAuthErrorCode.InvalidClient, "Malformed client credentials.");
+    }
     if (clientId && clientId !== headerId) throw new OAuthError(OAuthErrorCode.InvalidClient, "client_id mismatch.");
     clientId = headerId;
-    secret = decodeURIComponent(decoded.slice(sep + 1));
   }
   if (!clientId) throw new OAuthError(OAuthErrorCode.InvalidClient, "client_id is required.");
   const client = await clients.resolve(clientId);

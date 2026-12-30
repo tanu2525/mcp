@@ -1,34 +1,37 @@
 import type { NextFunction, Request, Response } from "express";
+import { sha256 } from "./crypto.js";
+import type { SharedState } from "./shared-state.js";
 
 /**
- * Small fixed-window rate limiter, in memory, per client IP.
- * Enough to slow down credential guessing on the sign-in form and abuse of the
- * registration and token endpoints on one instance. With several instances, put a
- * shared limiter (proxy, gateway or Redis) in front as well.
+ * Fixed-window rate limiter over SharedState. With MongoDB the counts are shared by
+ * every server instance and survive restarts. Keys are hashed before storage, so client
+ * IPs and customer IDs are not written to the database in clear.
  */
 export class RateLimiter {
-  private readonly hits = new Map<string, { count: number; resetAt: number }>();
-
   constructor(
+    private readonly state: SharedState,
+    /** Distinguishes limiters that share the state, e.g. "signin". */
+    private readonly name: string,
     private readonly limit: number,
     private readonly windowMs: number,
   ) {}
 
   /** Counts one hit; returns seconds to wait when over the limit, else 0. */
-  hit(key: string, now = Date.now()): number {
-    let entry = this.hits.get(key);
-    if (!entry || entry.resetAt <= now) {
-      if (this.hits.size > 50_000) this.prune(now);
-      entry = { count: 0, resetAt: now + this.windowMs };
-      this.hits.set(key, entry);
-    }
-    entry.count += 1;
-    return entry.count > this.limit ? Math.ceil((entry.resetAt - now) / 1000) : 0;
+  async hit(key: string, now = Date.now()): Promise<number> {
+    const { count, resetAt } = await this.state.hit(`${this.name}:${sha256(key)}`, this.windowMs, now);
+    return count > this.limit ? Math.max(1, Math.ceil((resetAt - now) / 1000)) : 0;
   }
 
-  middleware(onLimited: (req: Request, res: Response, retryAfter: number) => void) {
-    return (req: Request, res: Response, next: NextFunction) => {
-      const wait = this.hit(req.ip ?? "unknown");
+  /**
+   * Express middleware keyed by client IP (or `keyOf`). Errors from the store go to the
+   * error handler (fail closed): a limiter that cannot count does not let traffic through.
+   */
+  middleware(
+    onLimited: (req: Request, res: Response, retryAfter: number) => void,
+    keyOf: (req: Request) => string = (req) => req.ip ?? "unknown",
+  ) {
+    return async (req: Request, res: Response, next: NextFunction) => {
+      const wait = await this.hit(keyOf(req));
       if (wait > 0) {
         res.set("Retry-After", String(wait));
         onLimited(req, res, wait);
@@ -36,9 +39,5 @@ export class RateLimiter {
       }
       next();
     };
-  }
-
-  private prune(now: number) {
-    for (const [k, v] of this.hits) if (v.resetAt <= now) this.hits.delete(k);
   }
 }

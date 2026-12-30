@@ -11,6 +11,11 @@ import {
   parseSubmitResponse,
   parseTemplatesResponse,
   parseVerifyResponse,
+  parseConsoleReport,
+  type ConsoleReport,
+  type SendBulkSmsInput,
+  type SendBulkWhatsappInput,
+  type ReportQuery,
   type AuthkeyApi,
   type AuthkeyAccount,
   type AuthkeyTemplate,
@@ -39,6 +44,10 @@ export interface LiveAuthkeyOptions {
   consoleBaseUrl: string;
   /** https://authkey.io: balance endpoint. */
   webBaseUrl: string;
+  /** https://napi.authkey.io: RCS campaign report. */
+  napiBaseUrl?: string;
+  /** Console login of THIS account, for reports. Never another account's. */
+  console?: { userId: string; token: string };
   /** Injected in tests; defaults to global fetch. */
   fetch?: typeof fetch;
 }
@@ -210,7 +219,85 @@ export class LiveAuthkeyApi implements AuthkeyApi {
     return parseMessageSubmitResponse(raw);
   }
 
+  async sendBulkWhatsapp(input: SendBulkWhatsappInput): Promise<MessageSubmission> {
+    const headerValues = input.header
+      ? { headerData: input.header.url, ...(input.header.fileName ? { headerFileName: input.header.fileName } : {}) }
+      : undefined;
+    return this.postJson("sendBulkWhatsapp", this.options.consoleBaseUrl, "/restapi/requestjson_v2.0.php", {
+      version: "2.0",
+      country_code: input.countryCode,
+      wid: input.templateId,
+      type: headerValues ? "media" : "text",
+      data: input.recipients.map((r) => ({
+        mobile: r.mobile,
+        ...(headerValues ? { headerValues } : {}),
+        ...(Object.keys(r.bodyValues).length ? { bodyValues: r.bodyValues } : {}),
+      })),
+    });
+  }
+
+  async sendBulkSms(input: SendBulkSmsInput): Promise<MessageSubmission> {
+    // Documented with the key IN THE BODY and no auth header, like bulk RCS. The text already
+    // has its values, so the optional per-message "param" is not needed.
+    const body = {
+      version: "1.0",
+      authkey: this.options.apiKey,
+      encrpt: "0",
+      pe_id: input.entityId,
+      template_id: input.dltTemplateId,
+      country_code: input.countryCode,
+      is_unicode: input.messages.some((m) => /[^\u0000-\u007f]/.test(m.text)) ? 1 : 0,
+      sender: input.senderId,
+      messages: input.messages.map((m) => ({ dest: [m.mobile], text: m.text })),
+    };
+    const url = this.url(this.options.consoleBaseUrl, "/restapi/bulksms_json.php", {}, false);
+    const headers = { "Content-Type": "application/json", Accept: "application/json" };
+    return parseMessageSubmitResponse(await this.call("sendBulkSms", url, { method: "POST", headers, body: JSON.stringify(body) }, true));
+  }
+
+  async getMessageReport(query: ReportQuery): Promise<ConsoleReport> {
+    if (query.channel === "rcs") {
+      return this.consoleReport("getRcsReport", this.options.napiBaseUrl ?? "https://napi.authkey.io", "/api/v1/rcsCampReport", {
+        method: "campaign_report",
+        from_date: query.dateFrom,
+        to_date: query.dateTo,
+      });
+    }
+    return this.consoleReport("getMessageReport", this.options.consoleBaseUrl, `/api/${query.channel}_report.php`, {
+      method: "summary",
+      date_from: query.dateFrom,
+      date_to: query.dateTo,
+    });
+  }
+
   // ---------------------------------------------------------------- internals
+
+  private consoleLogin(): { userId: string; token: string } {
+    if (this.options.console) return this.options.console;
+    throw new AppError(
+      "FORBIDDEN",
+      "Message reports are not set up for this Authkey account: they need its console user ID and token on the server.",
+    );
+  }
+
+  private async consoleReport(operation: string, base: string, path: string, params: Record<string, string>): Promise<ConsoleReport> {
+    const { userId, token } = this.consoleLogin();
+    const body = JSON.stringify({ ...params, user_id: Number(userId), token });
+    const init = { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json" }, body };
+    return parseConsoleReport(await this.consoleCall(operation, this.url(base, path, {}, false), init));
+  }
+
+  /** call(), but a refusal is about the console token, not the API key. */
+  private async consoleCall(operation: string, url: URL, init: RequestInit): Promise<unknown> {
+    try {
+      return await this.call(operation, url, init);
+    } catch (error) {
+      if (error instanceof AppError && error.code === "UNAUTHORIZED") {
+        throw new AppError("UNAUTHORIZED", "Authkey rejected the console token. It may have expired; update it on the server.");
+      }
+      throw error;
+    }
+  }
 
   /** POST JSON with the key in the Authorization header (never in the URL or body). */
   private async postJson(operation: string, base: string, path: string, body: unknown): Promise<MessageSubmission> {
@@ -270,7 +357,8 @@ export class LiveAuthkeyApi implements AuthkeyApi {
   }
 
   private scrub(text: string): string {
-    return text.split(this.options.apiKey).join("[REDACTED]");
+    const clean = text.split(this.options.apiKey).join("[REDACTED]");
+    return this.options.console ? clean.split(this.options.console.token).join("[REDACTED]") : clean;
   }
 
   private scrubError(error: unknown): unknown {
